@@ -78,10 +78,26 @@ def page_objects(page):
         r'self\.__next_f\.push\(\[1,("(?:\\.|[^"\\])*")\]\)', page)]
     if not chunks:
         raise ValueError('forecast_page_format_changed')
-    for line in ''.join(chunks).splitlines():
-        if ':' not in line: continue
-        data = line.split(':', 1)[1]
-        if not data.startswith(('{', '[')): continue
+    # Flight text records use a hexadecimal UTF-8 byte length. They can
+    # contain newlines and the next record follows without a separator.
+    stream = ''.join(chunks).encode('utf-8')
+    cursor = 0
+    text_header = re.compile(rb'[0-9a-f]+:T([0-9a-f]{1,8}),')
+    while cursor < len(stream):
+        header = text_header.match(stream, cursor)
+        if header:
+            cursor = header.end() + int(header[1], 16)
+            if cursor > len(stream):
+                raise ValueError('forecast_text_truncated')
+            continue
+        end = stream.find(b'\n', cursor)
+        if end < 0: end = len(stream)
+        line = stream[cursor:end]
+        cursor = end + 1
+        if not re.match(rb'[0-9a-f]+:', line): continue
+        data = line.split(b':', 1)[1]
+        if data.startswith(b'T'): raise ValueError('forecast_text_invalid')
+        if not data.startswith((b'{', b'[')): continue
         try: value = json.loads(data)
         except ValueError: continue
         yield from objects(value)

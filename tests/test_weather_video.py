@@ -28,6 +28,21 @@ class Response(io.BytesIO):
         super().__init__(data);self.url=url;self.headers={'Content-Type':content_type,'Content-Length':str(len(data) if length is None else length)}
 
 class WeatherVideoTests(unittest.TestCase):
+    def test_byte_counted_text_before_article_and_across_chunks(self):
+        item = dict(content(), media=[media()])
+        text = 'Morning °F\n2:{"untrusted":true}\nEnd'
+        frame = 'a:T%x,%s' % (len(text.encode()), text)
+        stream = frame + 'b:T3,abc' + 'c:' + json.dumps(item) + '\n'
+        page = ''.join('self.__next_f.push([1,' + json.dumps(part) + '])'
+                       for part in (stream[:8], stream[8:]))
+        self.assertFalse(any('untrusted' in row for row in video.page_objects(page)))
+        self.assertEqual(video.select_video(page, item['id'], ARTICLE, NOW)['durationSeconds'], 159)
+
+    def test_bad_text_lengths_are_rejected(self):
+        for frame in ('a:T10,short', 'a:Tzz,invalid'):
+            with self.assertRaisesRegex(ValueError, 'forecast_text_'):
+                list(video.page_objects('self.__next_f.push([1,' + json.dumps(frame) + '])'))
+
     def test_dedicated_weather_role_selects_forecast_not_generic_channel_keywords(self):
         item=content();identifier,url=video.lead(flight(dict(type='weather_lead',data=dict(content=item))))
         item['media']=[media()];result=video.select_video(flight(dict(voltronArticle=item)),identifier,url,NOW)
