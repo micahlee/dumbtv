@@ -121,6 +121,10 @@ class WeatherVideoTests(unittest.TestCase):
             self.assertEqual(video.refresh({})['status'],'disabled')
             with self.assertRaises(RuntimeError):video.refresh(dict(weather_video=dict(enabled=True),owner_host='other-host'))
 
+    def test_flight_errors_are_reported_as_format_failures(self):
+        for reason in ('forecast_text_truncated', 'forecast_text_invalid'):
+            self.assertEqual(video.failure_code(ValueError(reason)), 'forecast_page_format_changed')
+
     def test_stale_lead_and_recovery_are_content_free(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)/'weather-video'

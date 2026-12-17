@@ -294,6 +294,8 @@ def record_health(folder, health):
 
 def failure_code(error):
     # External errors may carry URLs, device identifiers or private paths.
+    if isinstance(error, ValueError) and str(error) in {'forecast_text_truncated', 'forecast_text_invalid'}:
+        return 'forecast_page_format_changed'
     if isinstance(error, (ValueError, RuntimeError)) and str(error) in {
         'forecast_stale', 'forecast_future', 'forecast_page_format_changed',
         'forecast_lead_ambiguous', 'forecast_article_mismatch', 'forecast_video_ambiguous',
