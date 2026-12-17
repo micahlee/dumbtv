@@ -97,6 +97,25 @@ class ForecastRetryTests(unittest.TestCase):
         record = dict(revision=11, data=dict(recordJSON=json.dumps(watch)))
         return json.dumps(dict(data=dict(sreData=dict(watch=dict(records=[record]))))).encode()
 
+    def test_ambiguous_video_requires_matching_advice_and_only_one_new_selection(self):
+        path, watch = self.follow_fixture()
+        video.atomic_json(self.health, dict(self.original, reason='forecast_video_ambiguous'))
+        with patch.object(video.subprocess, 'run') as query:
+            query.return_value.stdout = self.follow_output(watch)
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+            self.run_refresh.assert_not_called()
+            watch['broadcast']['status'] = 'video_selection_ambiguous'
+            query.return_value.stdout = self.follow_output(watch)
+            def still_ambiguous(config, prepare_only, folder, health):
+                health.update(stage='selection')
+                raise ValueError('forecast_video_ambiguous')
+            self.run_refresh.side_effect = still_ambiguous
+            with self.assertRaisesRegex(ValueError, 'forecast_video_ambiguous'):
+                video.follow_attempt(path, self.attempt)
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+            self.run_refresh.assert_called_once()
+            self.assertEqual(video.private_receipt(self.health)['retryOf'], self.attempt)
+
     def test_owner_followup_once_and_normal_job_unchanged(self):
         path, watch = self.follow_fixture()
         with patch.object(video.subprocess, 'run') as query:
