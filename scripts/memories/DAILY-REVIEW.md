@@ -277,8 +277,11 @@ The normal hourly job remains unchanged. An authorized local caller can use
 `weather_video.allow_source_retry` explicitly set to true. ATTEMPT is the
 integer attemptedAt from the original failed health receipt. The caller must
 independently validate the recommendation, its expiry and its authority.
-The owner accepts only stale selections or transient discovery/download
-timeouts after ten minutes and before the next hourly opportunity. It checks
+The owner accepts stale selections, an ambiguous forecast video or transient
+discovery/download timeouts after ten minutes and before the next hourly
+opportunity. Follow-up requires the exact diagnosis for the failed attempt.
+An ambiguous video permits one fresh lookup. A download still requires a
+single eligible video from the station and all usual freshness checks. It checks
 the latest receipt under the existing lock, persists a private retry.json
 claim before acquisition and tags the resulting health record with retryOf.
 A retry cannot trigger a further retry. Preserve uncertain claims. A declined

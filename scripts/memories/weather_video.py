@@ -280,10 +280,15 @@ def private_receipt(path):
         return row
 
 
-def retryable(row):
-    return (row.get('stage'), row.get('reason')) in (
-        ('selection', 'forecast_stale'), ('discovery', 'timeout'),
-        ('download', 'timeout'), ('download', 'forecast_download_timeout'))
+def retry_diagnosis(row):
+    # Re-read the station after a failed selection. Never choose an ambiguous clip.
+    return {
+        ('selection', 'forecast_stale'): 'selected_source_expired',
+        ('selection', 'forecast_video_ambiguous'): 'video_selection_ambiguous',
+        ('discovery', 'timeout'): 'discovery_failed',
+        ('download', 'timeout'): 'download_failed',
+        ('download', 'forecast_download_timeout'): 'download_failed',
+    }.get((str(row.get('stage')), str(row.get('reason'))))
 
 
 def claim_retry(folder, attempt, now):
@@ -296,7 +301,7 @@ def claim_retry(folder, attempt, now):
             or type(prior.get('attemptedAt')) is not int or prior['attemptedAt'] != attempt
             or type(finished) is not int or finished < attempt or now - finished < 600_000
             or now - attempt >= 3_600_000
-            or not retryable(prior)):
+            or not retry_diagnosis(prior)):
         return False
     path = folder/'retry.json'
     try:
@@ -330,7 +335,7 @@ def start_followup(config, config_path, health):
     policy = config['weather_video']
     delay = policy.get('sre_followup_seconds')
     if (policy.get('allow_source_retry') is not True or type(delay) is not int
-            or not 600 <= delay <= 3300 or not retryable(health)):
+            or not 600 <= delay <= 3300 or not retry_diagnosis(health)):
         return
     # One failure-bound continuation. Never block the photo sync or retry a retry.
     subprocess.Popen(['/usr/bin/python3', '-B', str(Path(__file__).resolve()),
@@ -340,7 +345,7 @@ def start_followup(config, config_path, health):
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def recommended(result, attempt, now):
+def recommended(result, attempt, now, diagnosis):
     if result.get('errors'):
         return False
     rows = result['data']['sreData']['watch']['records']
@@ -356,7 +361,7 @@ def recommended(result, attempt, now):
     return (watch['contract'] == 'sre.observer-watch/v1'
             and watch['status'] == 'fresh' and 0 <= now-checked_ms <= 180_000
             and evidence['revision'] > 0 and attempt < evidence['checkedAt'] <= checked_ms
-            and evidence['status'] in ('selected_source_expired', 'discovery_failed', 'download_failed')
+            and diagnosis is not None and evidence['status'] == diagnosis
             and decision['next'] == 'suggest_source_refresh'
             and decision['recommendationID'] == 'wyff-refresh-'+str(attempt)
             and decision['recommendedAttempt'] == decision['lastAttempt'] == attempt
@@ -375,7 +380,7 @@ def follow_attempt(config_path, attempt):
         folder = Path(config['state_dir']).expanduser()/'weather-video'
         prior = private_receipt(folder/'health.json')
         if (prior.get('attemptedAt') != attempt or prior.get('status') != 'failed'
-                or not retryable(prior) or 'retryOf' in prior):
+                or not retry_diagnosis(prior) or 'retryOf' in prior):
             return declined
         remaining = prior['finishedAt']/1000 + delay - time.time()
         if remaining > delay or remaining < -180:
@@ -388,7 +393,7 @@ def follow_attempt(config_path, attempt):
                                 capture_output=True, check=True, timeout=30)
         if json.loads(config_path.read_text()) != config:
             return declined
-        if not recommended(json.loads(output.stdout), attempt, int(time.time()*1000)):
+        if not recommended(json.loads(output.stdout), attempt, int(time.time()*1000), retry_diagnosis(prior)):
             return declined
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError,
             OverflowError, subprocess.SubprocessError):
