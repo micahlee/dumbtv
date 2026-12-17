@@ -484,7 +484,7 @@ def main():
     if config.get("weather_video", {}).get("enabled") and not args.dry_run:
         import weather_video
         try:
-            print(json.dumps({"weatherVideo": weather_video.refresh(config, args.prepare_only)}))
+            print(json.dumps({"weatherVideo": weather_video.refresh(config, args.prepare_only, follow_config=args.config)}))
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
             print(json.dumps({"weatherVideo": "refresh_failed_cache_retained"}), file=sys.stderr)
     try:
