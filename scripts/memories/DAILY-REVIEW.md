@@ -269,3 +269,18 @@ Only published reports a verified clip digest and remote manifest digest.
 Prepared describes the local cache alone. Neither proves playback. The snapshot
 omits titles, URLs, device addresses and error text. Failure to write telemetry
 leaves the normal refresh independent. Readers must bound the age of each record.
+
+### Optional forecast retry
+
+The normal hourly job remains unchanged. An authorized local caller can use
+`weather_video.py --config CONFIG --retry-attempt-ms ATTEMPT` only with
+`weather_video.allow_source_retry` explicitly set to true. ATTEMPT is the
+integer attemptedAt from the original failed health receipt. The caller must
+independently validate the recommendation, its expiry and its authority.
+The owner accepts only stale selections or transient discovery/download
+timeouts after ten minutes and before the next hourly opportunity. It checks
+the latest receipt under the existing lock, persists a private retry.json
+claim before acquisition and tags the resulting health record with retryOf.
+A retry cannot trigger a further retry. Preserve uncertain claims. A declined
+or busy result is a no-op. Check the returned status and independent TV and
+consumer evidence before reporting recovery. This option creates no schedule.

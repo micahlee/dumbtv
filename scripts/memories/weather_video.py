@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
+import tempfile
 import subprocess
 import time
 from urllib.parse import urljoin, urlsplit
@@ -262,7 +264,65 @@ def publish(adb, folder, value):
         if NAME.fullmatch(obsolete) and obsolete not in (name, prior): adb.call('shell', 'rm -f '+REMOTE+'/'+obsolete)
 
 
-def refresh(config, prepare_only=False):
+def private_receipt(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 4096):
+            raise ValueError('forecast_receipt_invalid')
+        raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise ValueError('forecast_receipt_invalid')
+        row = json.loads(raw)
+        if not isinstance(row, dict):
+            raise ValueError('forecast_receipt_invalid')
+        return row
+
+
+def claim_retry(folder, attempt, now):
+    # Called under refresh.lock. Persist the high-water mark BEFORE acquisition.
+    # A crash or a missing completion receipt never permits replay.
+    prior = private_receipt(folder/'health.json')
+    finished = prior.get('finishedAt')
+    if (prior.get('contract') != 'forecast.health/v1' or prior.get('status') != 'failed'
+            or prior.get('retryOf') is not None or type(attempt) is not int or attempt <= 0
+            or type(prior.get('attemptedAt')) is not int or prior['attemptedAt'] != attempt
+            or type(finished) is not int or finished < attempt or now - finished < 600_000
+            or now - attempt >= 3_600_000
+            or (prior.get('stage'), prior.get('reason')) not in (
+                ('selection', 'forecast_stale'), ('discovery', 'timeout'),
+                ('download', 'timeout'), ('download', 'forecast_download_timeout'))):
+        return False
+    path = folder/'retry.json'
+    try:
+        previous = private_receipt(path)
+    except FileNotFoundError:
+        previous = None
+    if previous is not None:
+        if (previous.get('contract') != 'forecast.retry/v1'
+                or type(previous.get('attempt')) is not int or previous['attempt'] <= 0
+                or previous['attempt'] >= attempt or type(previous.get('claimedAt')) is not int
+                or previous['claimedAt'] < previous['attempt'] or attempt <= previous['claimedAt']):
+            return False
+    with tempfile.NamedTemporaryFile(dir=folder, mode='w', delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(dict(contract='forecast.retry/v1', attempt=attempt, claimedAt=now), stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            temp.replace(path)
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temp.unlink(missing_ok=True)
+    return True
+
+
+def refresh(config, prepare_only=False, retry_attempt=None):
     if not config.get('weather_video', {}).get('enabled'): return dict(status='disabled')
     if socket.gethostname() != config['owner_host']: raise RuntimeError('forecast_wrong_host')
     folder = Path(config['state_dir']).expanduser()/'weather-video'; folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -271,6 +331,11 @@ def refresh(config, prepare_only=False):
         except BlockingIOError: return dict(status='already_running')
         health = dict(contract='forecast.health/v1', attemptedAt=int(time.time()*1000),
                       stage='acquisition', status='running')
+        if retry_attempt is not None:
+            if (prepare_only or config['weather_video'].get('allow_source_retry') is not True
+                    or not claim_retry(folder, retry_attempt, health['attemptedAt'])):
+                return dict(status='retry_declined')
+            health['retryOf'] = retry_attempt
         record_health(folder, health)
         try:
             result = refresh_locked(config, prepare_only, folder, health)
@@ -335,9 +400,10 @@ def refresh_locked(config, prepare_only, folder, health):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__); parser.add_argument('--config', required=True)
+    parser.add_argument('--retry-attempt-ms', type=int, help='Retry only this exact failed source attempt when enabled')
     parser.add_argument('--prepare-only', action='store_true'); args = parser.parse_args(); os.umask(0o077)
     try:
-        print(json.dumps(refresh(json.loads(Path(args.config).read_text()), args.prepare_only)))
+        print(json.dumps(refresh(json.loads(Path(args.config).read_text()), args.prepare_only, args.retry_attempt_ms)))
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         print(json.dumps(dict(status='failed_previous_cache_retained', reason=type(error).__name__)))
         return 1
