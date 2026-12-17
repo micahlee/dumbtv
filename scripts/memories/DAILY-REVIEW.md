@@ -254,3 +254,18 @@ Uncertainty may reference an actual failed read to explain missing coverage.
 Such a read cannot support a `same` judgment; invented read IDs are rejected.
 The failed-read audit is retained while only completed facts become verified
 cache dependencies. This generation invalidates earlier failure-only judgments.
+
+### Forecast acquisition evidence
+
+The Mini writes a private weather-video/health.json snapshot under the refresh
+lock. Check attemptedAt and finishedAt (epoch milliseconds) against the
+refresh schedule. Missing, stale or running evidence cannot prove recovery.
+The stage distinguishes discovery, selection, cache, download, commit,
+connection and delivery. A failed selection with forecast_stale means the
+chosen lead exceeded the original publication window. It says nothing about
+other articles. A cache hit never extends that window.
+
+Only published reports a verified clip digest and remote manifest digest.
+Prepared describes the local cache alone. Neither proves playback. The snapshot
+omits titles, URLs, device addresses and error text. Failure to write telemetry
+leaves the normal refresh independent. Readers must bound the age of each record.

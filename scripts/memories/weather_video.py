@@ -145,7 +145,8 @@ def select_video(page, identifier, article_url, now):
     if len(candidates) != 1: raise ValueError('forecast_video_ambiguous')
     video = candidates[0]
     published = timestamp(video.get('created_at'))
-    if published > now+300 or now-published >= MAX_AGE: raise ValueError('forecast_stale')
+    if published > now+300: raise ValueError('forecast_future')
+    if now-published >= MAX_AGE: raise ValueError('forecast_stale')
     duration = video.get('duration')
     if not isinstance(duration, (int, float)) or not 10 <= duration <= 600: raise ValueError('forecast_duration_invalid')
     renditions = [v for v in video.get('transcodings', [])
@@ -192,16 +193,39 @@ def download(url, folder):
     finally: temp.unlink(missing_ok=True)
 
 
-def prepare(folder, now):
-    identifier, article = lead(html(WEATHER)); value = select_video(html(article), identifier, article, now)
+def valid_cache(target, name):
+    if not 0 < target.stat().st_size <= MAX_VIDEO:
+        return False
+    digest = hashlib.sha256()
+    with target.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return name == 'forecast_' + digest.hexdigest() + '.mp4'
+
+
+def prepare(folder, now, health=None):
+    if health is None:
+        health = {}
+    health.update(stage='discovery')
+    identifier, article = lead(html(WEATHER))
+    health.update(stage='selection')
+    value = select_video(html(article), identifier, article, now)
+    health.update(stage='cache', publishedAt=value['publishedAt'], expiresAt=value['expiresAt'])
     previous = json.loads((folder/'source.json').read_text()) if (folder/'source.json').exists() else {}
     name = previous.get('file', '')
     if (previous.get('videoId'), previous.get('mediaURL')) == (value['videoId'], value['mediaURL']) and NAME.fullmatch(name):
         target = folder/name
-        if target.is_file() and target.stat().st_size == previous.get('bytes'):
+        if (target.is_file() and not target.is_symlink() and target.stat().st_size == previous.get('bytes')
+                and valid_cache(target, name)):
             size = target.stat().st_size
-        else: name, size = download(value['mediaURL'], folder)
-    else: name, size = download(value['mediaURL'], folder)
+            health.update(acquisition='reused')
+        else:
+            health.update(stage='download', acquisition='replace_invalid')
+            name, size = download(value['mediaURL'], folder)
+    else:
+        health.update(stage='download', acquisition='new')
+        name, size = download(value['mediaURL'], folder)
+    health.update(stage='commit')
     manifest = dict(version=1, source='WYFF', file=name, bytes=size, title=value['title'],
                     publishedAt=value['publishedAt'], expiresAt=value['expiresAt'],
                     durationSeconds=value['durationSeconds'], fetchedAt=now*1000)
@@ -230,6 +254,9 @@ def publish(adb, folder, value):
         adb.call('shell', 'mv '+REMOTE+'/'+name+'.next '+REMOTE+'/'+name)
     adb.call('push', str(folder/'forecast.json'), REMOTE+'/forecast.json.next')
     adb.call('shell', 'mv '+REMOTE+'/forecast.json.next '+REMOTE+'/forecast.json')
+    committed = adb.call('shell', 'sha256sum '+REMOTE+'/forecast.json').split()
+    if not committed or committed[0] != hashlib.sha256((folder/'forecast.json').read_bytes()).hexdigest():
+        raise RuntimeError('forecast_manifest_mismatch')
     listing = adb.call('shell', 'ls '+REMOTE).splitlines()
     for obsolete in listing:
         if NAME.fullmatch(obsolete) and obsolete not in (name, prior): adb.call('shell', 'rm -f '+REMOTE+'/'+obsolete)
@@ -242,19 +269,66 @@ def refresh(config, prepare_only=False):
     with (folder/'refresh.lock').open('a') as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: return dict(status='already_running')
-        value = prepare(folder, int(time.time()))
-        result = dict(status='prepared', publishedAt=value['publishedAt'], expiresAt=value['expiresAt'], bytes=value['bytes'])
-        if not prepare_only:
-            from sync import ADB
-            adb = ADB(config['adb'], config.get('device', ''), config.get('adb_port', 5038), config.get('device_service'))
-            if adb.connect(): publish(adb, folder, value); result['status'] = 'published'
-            else: result['status'] = 'tv_offline'
-        # Keep current and one predecessor locally; the native player pins its open file.
-        previous = json.loads((folder/'status.json').read_text()) if (folder/'status.json').exists() else {}
-        for p in folder.iterdir():
-            if NAME.fullmatch(p.name) and p.name not in (value['file'], previous.get('file')): p.unlink()
-        result['file'] = value['file']; atomic_json(folder/'status.json', result)
-        return result
+        health = dict(contract='forecast.health/v1', attemptedAt=int(time.time()*1000),
+                      stage='acquisition', status='running')
+        record_health(folder, health)
+        try:
+            result = refresh_locked(config, prepare_only, folder, health)
+        except Exception as error:
+            health.update(status='failed', reason=failure_code(error))
+            raise
+        else:
+            health.update(status=result['status'])
+            return result
+        finally:
+            record_health(folder, dict(health, finishedAt=int(time.time()*1000)))
+
+
+def record_health(folder, health):
+    # Monitoring failures cannot block a valid acquisition or mask its exception.
+    try:
+        atomic_json(folder/'health.json', health)
+    except OSError:
+        pass
+
+
+def failure_code(error):
+    # External errors may carry URLs, device identifiers or private paths.
+    if isinstance(error, (ValueError, RuntimeError)) and str(error) in {
+        'forecast_stale', 'forecast_future', 'forecast_page_format_changed',
+        'forecast_lead_ambiguous', 'forecast_article_mismatch', 'forecast_video_ambiguous',
+        'forecast_format_unavailable', 'forecast_media_incomplete', 'forecast_media_invalid',
+        'forecast_download_timeout', 'forecast_transfer_incomplete', 'forecast_manifest_mismatch',
+        'forecast_source_invalid', 'forecast_media_too_large', 'forecast_date_invalid'
+    }:
+        return str(error)
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        return 'timeout'
+    if isinstance(error, OSError):
+        return 'io_error'
+    return 'unknown'
+
+
+def refresh_locked(config, prepare_only, folder, health):
+    value = prepare(folder, int(time.time()), health)
+    result = dict(status='prepared', publishedAt=value['publishedAt'], expiresAt=value['expiresAt'], bytes=value['bytes'])
+    health.update(stage='cache', publishedAt=value['publishedAt'], expiresAt=value['expiresAt'],
+                  digest=value['file'][9:-4])
+    if not prepare_only:
+        health.update(stage='connection')
+        from sync import ADB
+        adb = ADB(config['adb'], config.get('device', ''), config.get('adb_port', 5038), config.get('device_service'))
+        if adb.connect():
+            health.update(stage='delivery')
+            publish(adb, folder, value)
+            result['status'] = 'published'
+        else: result['status'] = 'tv_offline'
+    # Keep current and one predecessor locally; the native player pins its open file.
+    previous = json.loads((folder/'status.json').read_text()) if (folder/'status.json').exists() else {}
+    for p in folder.iterdir():
+        if NAME.fullmatch(p.name) and p.name not in (value['file'], previous.get('file')): p.unlink()
+    result['file'] = value['file']; atomic_json(folder/'status.json', result)
+    return result
 
 
 def main():
