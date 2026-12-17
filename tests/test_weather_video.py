@@ -95,11 +95,12 @@ class WeatherVideoTests(unittest.TestCase):
 
     def test_publication_verifies_media_before_atomic_manifest_and_retains_predecessor(self):
         class ADB:
-            def __init__(self,fail=False):self.calls=[];self.fail=fail
+            def __init__(self,fail=False,wrong_manifest=False):self.calls=[];self.fail=fail;self.wrong_manifest=wrong_manifest
             def call(self,*args,**kwargs):
                 self.calls.append(args)
                 if args[0]=='shell' and args[1].startswith('cat '):return '{}'
                 if args[0]=='shell' and args[1].startswith('sha256sum '):
+                    if args[1].endswith('/forecast.json'): return 'bad' if self.wrong_manifest else video.hashlib.sha256(b'{}').hexdigest()
                     if '.next' not in args[1]: return ''
                     return ('bad' if self.fail else 'a'*64)+' file'
                 return ''
@@ -108,6 +109,7 @@ class WeatherVideoTests(unittest.TestCase):
             adb=ADB(True)
             with self.assertRaises(RuntimeError):video.publish(adb,root,value)
             self.assertFalse(any('forecast.json' in ' '.join(c) for c in adb.calls if c[0]=='push'))
+            with self.assertRaisesRegex(RuntimeError,'forecast_manifest_mismatch'):video.publish(ADB(wrong_manifest=True),root,value)
             adb=ADB();video.publish(adb,root,value)
             pushed=next(i for i,c in enumerate(adb.calls) if c[0]=='push' and c[-1].endswith('forecast.json.next'))
             verified=next(i for i,c in enumerate(adb.calls) if c[0]=='shell' and c[1].startswith('sha256sum ') and '.next' in c[1])
@@ -118,5 +120,35 @@ class WeatherVideoTests(unittest.TestCase):
         with patch.object(video,'prepare',side_effect=AssertionError('no fetch')):
             self.assertEqual(video.refresh({})['status'],'disabled')
             with self.assertRaises(RuntimeError):video.refresh(dict(weather_video=dict(enabled=True),owner_host='other-host'))
+
+    def test_flight_errors_are_reported_as_format_failures(self):
+        for reason in ('forecast_text_truncated', 'forecast_text_invalid'):
+            self.assertEqual(video.failure_code(ValueError(reason)), 'forecast_page_format_changed')
+
+    def test_stale_lead_and_recovery_are_content_free(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'weather-video'
+            config=dict(weather_video=dict(enabled=True),owner_host=socket.gethostname(),state_dir=directory)
+            source=content()
+            def html(url):
+                return flight(dict(type='weather_lead',data=dict(content=source))) if url==video.WEATHER else flight(dict(source,media=[media()]))
+            with patch.object(video,'html',side_effect=html),patch.object(video,'response',side_effect=lambda *a:Response(b'0000ftypcontent')):
+                with patch.object(video.time,'time',return_value=NOW+video.MAX_AGE):
+                    with self.assertRaisesRegex(ValueError,'forecast_stale'):video.refresh(config,True)
+                health=json.loads((root/'health.json').read_text())
+                self.assertEqual((health['stage'],health['reason']),('selection','forecast_stale'))
+                with patch.object(video.time,'time',return_value=NOW):
+                    result=video.refresh(config,True)
+                    clip=root/result['file']
+                    clip.write_bytes(b'x'*clip.stat().st_size)
+                    video.refresh(config,True)
+                    self.assertEqual(clip.read_bytes(),b'0000ftypcontent')
+                h=json.loads((root/'health.json').read_text())
+                self.assertEqual(h['status'],'prepared')
+                self.assertEqual(h['acquisition'],'replace_invalid')
+                self.assertEqual(h['digest'],video.hashlib.sha256(clip.read_bytes()).hexdigest())
+                self.assertNotIn('reason',h)
+                self.assertNotIn('title',h)
+                self.assertEqual(video.failure_code(OSError('private path')),'io_error')
 
 if __name__=='__main__':unittest.main()
