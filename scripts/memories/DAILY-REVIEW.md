@@ -284,3 +284,16 @@ claim before acquisition and tags the resulting health record with retryOf.
 A retry cannot trigger a further retry. Preserve uncertain claims. A declined
 or busy result is a no-op. Check the returned status and independent TV and
 consumer evidence before reporting recovery. This option creates no schedule.
+
+An optional owner follow-up also requires an integer
+`weather_video.sre_followup_seconds` from 600 to 3300. For example, 1200
+allows ten minutes of backoff plus two five-minute observation cycles.
+A failed ordinary sync starts one local continuation for that specific
+failure. The photo refresh continues immediately. After the delay the
+continuation reads only the SRE watch through the installed local Axon CLI.
+Missing, stale or partial monitoring, a changed configuration, a superseded
+attempt or expired advice stops the follow-up. The downloader still checks
+the original failure and claims it under lock. There is no recurring job.
+Remove the delay to disable follow-up or set allow_source_retry to false
+to disable all retries. A successful transfer still requires independent
+verification of consumer processing.

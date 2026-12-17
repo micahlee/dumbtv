@@ -78,3 +78,61 @@ class ForecastRetryTests(unittest.TestCase):
         self.assertEqual(self.retry(), 'published')
         self.assertEqual(video.private_receipt(self.health)['retryOf'], self.attempt)
         self.run_refresh.assert_called_once()
+
+    def follow_fixture(self):
+        self.config['weather_video']['sre_followup_seconds'] = 1200
+        path = self.folder/'config.json'
+        path.write_text(json.dumps(self.config))
+        now = self.attempt+1205000
+        self.clock.return_value = now/1000
+        watch = dict(contract='sre.observer-watch/v1', status='fresh',
+                     checked=video.dt.datetime.fromtimestamp(now/1000, video.dt.timezone.utc).isoformat(),
+                     broadcast=dict(revision=7, checkedAt=now-20000, status='selected_source_expired',
+                                    recovery=dict(next='suggest_source_refresh', lastAttempt=self.attempt,
+                                                  recommendedAttempt=self.attempt, validUntil=now+300000,
+                                                  recommendationID='wyff-refresh-'+str(self.attempt))))
+        return path, watch
+
+    def follow_output(self, watch):
+        record = dict(revision=11, data=dict(recordJSON=json.dumps(watch)))
+        return json.dumps(dict(data=dict(sreData=dict(watch=dict(records=[record]))))).encode()
+
+    def test_owner_followup_once_and_normal_job_unchanged(self):
+        path, watch = self.follow_fixture()
+        with patch.object(video.subprocess, 'run') as query:
+            query.return_value.stdout = self.follow_output(watch)
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'published')
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+            query.assert_called_once()
+            self.assertEqual(query.call_args.args[0][1:3], ['data', 'query'])
+        self.run_refresh.assert_called_once()
+        self.assertEqual(video.private_receipt(self.health)['retryOf'], self.attempt)
+
+    def test_followup_requires_live_matching_advice_and_unchanged_config(self):
+        with patch.object(video.subprocess, 'run') as query:
+            for field, value in [('status', 'partial'), ('checked', '2020-01-01T00:00:00Z'),
+                                 ('validUntil', self.attempt), ('lastAttempt', self.attempt+1),
+                                 ('recommendationID', 'another'), ('next', 'inspect_owner')]:
+                path, watch = self.follow_fixture()
+                target = watch if field in watch else watch['broadcast']['recovery']
+                target[field] = value
+                query.return_value.stdout = self.follow_output(watch)
+                self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+            path, watch = self.follow_fixture()
+            query.return_value.stdout = self.follow_output(watch)
+            with patch.object(video.time, 'sleep', side_effect=lambda _: path.write_text('{}')):
+                self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+        self.run_refresh.assert_not_called()
+
+    def test_only_eligible_normal_failure_starts_one_continuation(self):
+        path, _ = self.follow_fixture()
+        def fail(config, prepare_only, folder, health):
+            health['stage'] = 'selection'
+            raise ValueError('forecast_stale')
+        self.run_refresh.side_effect = fail
+        with patch.object(video.subprocess, 'Popen') as launch:
+            for prepare_only in (True, False):
+                with self.assertRaisesRegex(ValueError, 'forecast_stale'):
+                    video.refresh(self.config, prepare_only, follow_config=path)
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0][-2], '--follow-attempt-ms')

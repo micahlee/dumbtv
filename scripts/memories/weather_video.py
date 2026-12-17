@@ -280,6 +280,12 @@ def private_receipt(path):
         return row
 
 
+def retryable(row):
+    return (row.get('stage'), row.get('reason')) in (
+        ('selection', 'forecast_stale'), ('discovery', 'timeout'),
+        ('download', 'timeout'), ('download', 'forecast_download_timeout'))
+
+
 def claim_retry(folder, attempt, now):
     # Called under refresh.lock. Persist the high-water mark BEFORE acquisition.
     # A crash or a missing completion receipt never permits replay.
@@ -290,9 +296,7 @@ def claim_retry(folder, attempt, now):
             or type(prior.get('attemptedAt')) is not int or prior['attemptedAt'] != attempt
             or type(finished) is not int or finished < attempt or now - finished < 600_000
             or now - attempt >= 3_600_000
-            or (prior.get('stage'), prior.get('reason')) not in (
-                ('selection', 'forecast_stale'), ('discovery', 'timeout'),
-                ('download', 'timeout'), ('download', 'forecast_download_timeout'))):
+            or not retryable(prior)):
         return False
     path = folder/'retry.json'
     try:
@@ -322,7 +326,77 @@ def claim_retry(folder, attempt, now):
     return True
 
 
-def refresh(config, prepare_only=False, retry_attempt=None):
+def start_followup(config, config_path, health):
+    policy = config['weather_video']
+    delay = policy.get('sre_followup_seconds')
+    if (policy.get('allow_source_retry') is not True or type(delay) is not int
+            or not 600 <= delay <= 3300 or not retryable(health)):
+        return
+    # One failure-bound continuation. Never block the photo sync or retry a retry.
+    subprocess.Popen(['/usr/bin/python3', '-B', str(Path(__file__).resolve()),
+                      '--config', str(Path(config_path).resolve()),
+                      '--follow-attempt-ms', str(health['attemptedAt'])],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def recommended(result, attempt, now):
+    if result.get('errors'):
+        return False
+    rows = result['data']['sreData']['watch']['records']
+    if len(rows) != 1 or rows[0]['revision'] <= 0:
+        return False
+    watch = json.loads(rows[0]['data']['recordJSON'])
+    checked = dt.datetime.fromisoformat(watch['checked'].replace('Z', '+00:00'))
+    if checked.tzinfo is None:
+        return False
+    checked_ms = int(checked.timestamp()*1000)
+    evidence = watch['broadcast']
+    decision = evidence['recovery']
+    return (watch['contract'] == 'sre.observer-watch/v1'
+            and watch['status'] == 'fresh' and 0 <= now-checked_ms <= 180_000
+            and evidence['revision'] > 0 and attempt < evidence['checkedAt'] <= checked_ms
+            and evidence['status'] in ('selected_source_expired', 'discovery_failed', 'download_failed')
+            and decision['next'] == 'suggest_source_refresh'
+            and decision['recommendationID'] == 'wyff-refresh-'+str(attempt)
+            and decision['recommendedAttempt'] == decision['lastAttempt'] == attempt
+            and type(decision['validUntil']) is int and now < decision['validUntil'])
+
+
+def follow_attempt(config_path, attempt):
+    declined = dict(status='retry_declined')
+    try:
+        config = json.loads(config_path.read_text())
+        policy = config['weather_video']
+        delay = policy.get('sre_followup_seconds')
+        if (policy.get('allow_source_retry') is not True or type(delay) is not int
+                or not 600 <= delay <= 3300 or config['owner_host'] != socket.gethostname()):
+            return declined
+        folder = Path(config['state_dir']).expanduser()/'weather-video'
+        prior = private_receipt(folder/'health.json')
+        if (prior.get('attemptedAt') != attempt or prior.get('status') != 'failed'
+                or not retryable(prior) or 'retryOf' in prior):
+            return declined
+        remaining = prior['finishedAt']/1000 + delay - time.time()
+        if remaining > delay or remaining < -180:
+            return declined
+        time.sleep(max(0, remaining))
+        # Only a fixed read. No commands, paths or arguments from watch data.
+        query = '{sreData{watch(first:2){records{revision data{recordJSON}}}}}'
+        output = subprocess.run([str(Path.home()/'.local/bin/axon'), 'data', 'query',
+                                 '--home', str(Path.home()/'.axon/resources'), '--query', query],
+                                capture_output=True, check=True, timeout=30)
+        if json.loads(config_path.read_text()) != config:
+            return declined
+        if not recommended(json.loads(output.stdout), attempt, int(time.time()*1000)):
+            return declined
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError,
+            OverflowError, subprocess.SubprocessError):
+        return declined
+    return refresh(config, retry_attempt=attempt)
+
+
+def refresh(config, prepare_only=False, retry_attempt=None, follow_config=None):
     if not config.get('weather_video', {}).get('enabled'): return dict(status='disabled')
     if socket.gethostname() != config['owner_host']: raise RuntimeError('forecast_wrong_host')
     folder = Path(config['state_dir']).expanduser()/'weather-video'; folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -347,6 +421,12 @@ def refresh(config, prepare_only=False, retry_attempt=None):
             return result
         finally:
             record_health(folder, dict(health, finishedAt=int(time.time()*1000)))
+            if (follow_config and not prepare_only and retry_attempt is None
+                    and health['status'] == 'failed'):
+                try:
+                    start_followup(config, follow_config, health)
+                except (OSError, ValueError, RuntimeError):
+                    pass
 
 
 def record_health(folder, health):
@@ -400,9 +480,14 @@ def refresh_locked(config, prepare_only, folder, health):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__); parser.add_argument('--config', required=True)
-    parser.add_argument('--retry-attempt-ms', type=int, help='Retry only this exact failed source attempt when enabled')
-    parser.add_argument('--prepare-only', action='store_true'); args = parser.parse_args(); os.umask(0o077)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--follow-attempt-ms', type=int)
+    mode.add_argument('--retry-attempt-ms', type=int, help='Retry only this exact failed source attempt when enabled')
+    mode.add_argument('--prepare-only', action='store_true'); args = parser.parse_args(); os.umask(0o077)
     try:
+        if args.follow_attempt_ms is not None:
+            print(json.dumps(follow_attempt(Path(args.config), args.follow_attempt_ms)))
+            return 0
         print(json.dumps(refresh(json.loads(Path(args.config).read_text()), args.prepare_only, args.retry_attempt_ms)))
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         print(json.dumps(dict(status='failed_previous_cache_retained', reason=type(error).__name__)))
