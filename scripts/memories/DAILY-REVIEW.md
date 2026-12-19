@@ -300,3 +300,13 @@ the original failure and claims it under lock. There is no recurring job.
 Remove the delay to disable follow-up or set allow_source_retry to false
 to disable all retries. A successful transfer still requires independent
 verification of consumer processing.
+
+With weather_video.allow_device_recheck set to true and a serial-bound
+device service configured, the same delay permits one follow-up after an
+offline result. This is separate from allow_source_retry. It requires a
+fresh, gap-free SRE recommendation for the exact attempt and cached edition.
+The owner records its claim before connecting, never wakes the device,
+and only publishes to an awake TV. Standby and unknown power defer delivery.
+The owner checks both file hashes and never downloads another clip on this
+path. Remove allow_device_recheck to disable it. The next ordinary sync
+remains independent.

@@ -155,3 +155,77 @@ class ForecastRetryTests(unittest.TestCase):
                     video.refresh(self.config, prepare_only, follow_config=path)
             launch.assert_called_once()
             self.assertEqual(launch.call_args.args[0][-2], '--follow-attempt-ms')
+
+    def device_fixture(self):
+        self.config.update(adb='synthetic', device_service='adb-fixture')
+        self.config['weather_video'].update(allow_source_retry=False, allow_device_recheck=True)
+        path, watch = self.follow_fixture()
+        a = self.attempt
+        digest = video.hashlib.sha256(b'abc').hexdigest()
+        name = 'forecast_'+digest+'.mp4'
+        (self.folder/name).write_bytes(b'abc')
+        edition = dict(publishedAt=a, expiresAt=a+43200000)
+        video.atomic_json(self.folder/'forecast.json', dict(edition, source='WYFF', version=1, file=name, bytes=3))
+        video.atomic_json(self.health, dict(edition, contract='forecast.health/v1', attemptedAt=a,
+                                          finishedAt=a+5000, status='tv_offline', stage='connection', digest=digest))
+        watch['gaps'] = 0
+        b = watch['broadcast']
+        b.update(edition, status='tv_offline')
+        b['recovery'] = dict(next='reconcile_device', lastAttempt=a, validUntil=a+1505000,
+                             device=dict(id='wyff-device-'+str(a), attempt=a, revision=7, checkedAt=b['checkedAt'],
+                                         recommendedAt=a+900000, until=a+1505000, publishedAt=a, digest=digest))
+        return path, watch
+
+    def test_device_recheck_requires_matching_current_evidence(self):
+        path, watch = self.device_fixture()
+        with patch.object(video.subprocess, 'run') as query:
+            for field, bad in [('revision', 6), ('attempt', 1), ('digest', 'invalid'), ('until', 1)]:
+                device = watch['broadcast']['recovery']['device']
+                original = device[field]
+                device[field] = bad
+                query.return_value.stdout = self.follow_output(watch)
+                self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+                device[field] = original
+            watch['gaps'] = 1
+            query.return_value.stdout = self.follow_output(watch)
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+            watch['gaps'] = 0
+            query.return_value.stdout = self.follow_output(watch)
+            next(self.folder.glob('*.mp4')).write_bytes(b'bad')
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+        self.assertFalse((self.folder/'retry.json').exists())
+
+    def test_device_claim_once_without_acquisition(self):
+        from unittest.mock import MagicMock
+        path, watch = self.device_fixture()
+        sync = MagicMock()
+        adb = sync.ADB.return_value
+        manifest = video.hashlib.sha256((self.folder/'forecast.json').read_bytes()).hexdigest()
+        digest = video.private_receipt(self.health)['digest']
+        adb.call.side_effect = [' mWakefulness=Awake', 'missing', manifest, digest]
+        with patch.dict('sys.modules', sync=sync), patch.object(video.subprocess, 'run') as query, patch.object(video, 'publish') as publish:
+            query.return_value.stdout = self.follow_output(watch)
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'published')
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+            publish.assert_called_once()
+        self.run_refresh.assert_not_called()
+        result = video.private_receipt(self.health)
+        self.assertEqual(result['retryOf'], self.attempt)
+        self.assertEqual(video.private_receipt(self.folder/'retry.json')['claimedAt'], result['attemptedAt'])
+
+    def test_device_standby_unknown_and_superseded_are_never_written(self):
+        from unittest.mock import MagicMock
+        self.device_fixture()
+        value = video.private_receipt(self.folder/'forecast.json')
+        adb = MagicMock()
+        with patch.object(video, 'publish') as publish:
+            for state in ['Asleep', 'Dozing', 'Dreaming', 'Other']:
+                adb.call.return_value = 'mWakefulness='+state
+                health = {}
+                result = video.reconcile_cache(adb, self.folder, value, health, self.attempt+2000000)
+                self.assertEqual(result['status'], 'tv_offline')
+                self.assertEqual(health['deviceState'], 'unknown' if state == 'Other' else 'standby')
+            adb.call.side_effect = ['mWakefulness=Awake', json.dumps(dict(publishedAt=self.attempt+1))]
+            with self.assertRaises(RuntimeError):
+                video.reconcile_cache(adb, self.folder, value, {}, self.attempt+2000000)
+            publish.assert_not_called()

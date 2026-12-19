@@ -303,6 +303,10 @@ def claim_retry(folder, attempt, now):
             or now - attempt >= 3_600_000
             or not retry_diagnosis(prior)):
         return False
+    return persist_claim(folder, attempt, now)
+
+
+def persist_claim(folder, attempt, now):
     path = folder/'retry.json'
     try:
         previous = private_receipt(path)
@@ -331,11 +335,109 @@ def claim_retry(folder, attempt, now):
     return True
 
 
+def device_candidate(config, prior):
+    policy = config['weather_video']
+    return (policy.get('enabled') is True and policy.get('allow_device_recheck') is True
+            and bool(config.get('device_service')) and prior.get('status') == 'tv_offline'
+            and prior.get('stage') == 'connection' and 'retryOf' not in prior)
+
+
+def device_check(config_path, config, folder, prior, output):
+    # Never turn a recommendation into a new download, wake or retry chain.
+    declined = dict(status='retry_declined')
+    if output.get('errors'):
+        return declined
+    rows = output['data']['sreData']['watch']['records']
+    if len(rows) != 1 or rows[0]['revision'] <= 0:
+        return declined
+    watch = json.loads(rows[0]['data']['recordJSON'])
+    checked = dt.datetime.fromisoformat(watch['checked'].replace('Z', '+00:00'))
+    if checked.tzinfo is None:
+        return declined
+    stamp = int(checked.timestamp()*1000)
+    b = watch['broadcast']
+    r = b['recovery']
+    d = r['device']
+    a = prior['attemptedAt']
+    if not (watch['contract'] == 'sre.observer-watch/v1' and watch['status'] == 'fresh'
+            and watch['gaps'] == 0 and b['status'] == 'tv_offline'
+            and r['next'] == 'reconcile_device' and d['id'] == 'wyff-device-'+str(a)
+            and prior['contract'] == 'forecast.health/v1' and type(a) is int and a > 0
+            and r['lastAttempt'] == d['attempt'] == a and d['revision'] == b['revision'] > 0
+            and a <= prior['finishedAt'] < b['checkedAt'] == d['checkedAt'] <= stamp
+            and a < d['recommendedAt'] <= stamp and d['until'] == r['validUntil']
+            and d['digest'] == prior['digest'] and d['publishedAt'] == b['publishedAt'] == prior['publishedAt']
+            and b['expiresAt'] == prior['expiresAt'] == prior['publishedAt'] + 43200000):
+        return declined
+    with (folder/'refresh.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        value = private_receipt(folder/'forecast.json')
+        name = value['file']
+        if (not NAME.fullmatch(name) or name[9:-4] != prior['digest']
+                or value['source'] != 'WYFF' or value['version'] != 1
+                or value['publishedAt'] != prior['publishedAt'] or value['expiresAt'] != prior['expiresAt']
+                or (folder/name).is_symlink() or value['bytes'] != (folder/name).stat().st_size
+                or not valid_cache(folder/name, name)):
+            return declined
+        now = int(time.time()*1000)
+        deadline = min(stamp+180000, d['until'], a+3600000, value['expiresAt'])
+        if (not stamp <= now < deadline or now-prior['finishedAt'] < 600000
+                or json.loads(config_path.read_text()) != config
+                or private_receipt(folder/'health.json') != prior or not persist_claim(folder, a, now)):
+            return declined
+        health = dict(prior, attemptedAt=now, retryOf=a, status='running')
+        del health['finishedAt']
+        record_health(folder, health)
+        try:
+            from sync import ADB
+            adb = ADB(config['adb'], config.get('device', ''), config.get('adb_port', 5038), config['device_service'])
+            result = reconcile_cache(adb, folder, value, health, deadline)
+            health.update(status=result['status'])
+            return result
+        except Exception as error:
+            health.update(status='failed', reason=failure_code(error))
+            raise
+        finally:
+            record_health(folder, dict(health, finishedAt=int(time.time()*1000)))
+
+
+def reconcile_cache(adb, folder, value, health, deadline):
+    health['status'] = 'tv_offline'
+    if not adb.connect():
+        return dict(status='tv_offline')
+    states = re.findall(r'(?m)^\s*mWakefulness=(\w+)\s*$', adb.call('shell', 'dumpsys power'))
+    if states != ['Awake']:
+        health['deviceState'] = 'standby' if states in (['Asleep'], ['Dozing'], ['Dreaming']) else 'unknown'
+        return dict(status='tv_offline')
+    health.update(stage='delivery')
+    path = REMOTE+'/forecast.json'
+    old = adb.call('shell', 'if [ -f '+path+' ]; then cat '+path+'; else echo missing; fi')
+    if old != 'missing':
+        remote = json.loads(old)
+        if (type(remote['publishedAt']) is not int or remote['publishedAt'] > value['publishedAt']
+                or (remote['publishedAt'] == value['publishedAt'] and remote['file'] != value['file'])):
+            raise RuntimeError('forecast_manifest_mismatch')
+    def matches():
+        manifest = adb.call('shell', 'sha256sum '+path+' 2>/dev/null || true').split()
+        media = adb.call('shell', 'sha256sum '+REMOTE+'/'+value['file']+' 2>/dev/null || true').split()
+        return (manifest and manifest[0] == hashlib.sha256((folder/'forecast.json').read_bytes()).hexdigest()
+                and media and media[0] == health['digest'])
+    if old != 'missing' and matches():
+        return dict(status='published')
+    if int(time.time()*1000) >= deadline:
+        raise TimeoutError()
+    publish(adb, folder, value)
+    if not matches():
+        raise RuntimeError('forecast_transfer_incomplete')
+    return dict(status='published')
+
+
 def start_followup(config, config_path, health):
     policy = config['weather_video']
     delay = policy.get('sre_followup_seconds')
-    if (policy.get('allow_source_retry') is not True or type(delay) is not int
-            or not 600 <= delay <= 3300 or not retry_diagnosis(health)):
+    source = policy.get('allow_source_retry') is True and retry_diagnosis(health)
+    if (type(delay) is not int or not 600 <= delay <= 3300
+            or not (source or device_candidate(config, health))):
         return
     # One failure-bound continuation. Never block the photo sync or retry a retry.
     subprocess.Popen(['/usr/bin/python3', '-B', str(Path(__file__).resolve()),
@@ -374,13 +476,15 @@ def follow_attempt(config_path, attempt):
         config = json.loads(config_path.read_text())
         policy = config['weather_video']
         delay = policy.get('sre_followup_seconds')
-        if (policy.get('allow_source_retry') is not True or type(delay) is not int
+        if (type(delay) is not int
                 or not 600 <= delay <= 3300 or config['owner_host'] != socket.gethostname()):
             return declined
         folder = Path(config['state_dir']).expanduser()/'weather-video'
         prior = private_receipt(folder/'health.json')
-        if (prior.get('attemptedAt') != attempt or prior.get('status') != 'failed'
-                or not retry_diagnosis(prior) or 'retryOf' in prior):
+        device = device_candidate(config, prior)
+        source = (policy.get('allow_source_retry') is True and prior.get('status') == 'failed'
+                  and retry_diagnosis(prior))
+        if prior.get('attemptedAt') != attempt or 'retryOf' in prior or not (device or source):
             return declined
         remaining = prior['finishedAt']/1000 + delay - time.time()
         if remaining > delay or remaining < -180:
@@ -393,6 +497,8 @@ def follow_attempt(config_path, attempt):
                                 capture_output=True, check=True, timeout=30)
         if json.loads(config_path.read_text()) != config:
             return declined
+        if device:
+            return device_check(config_path, config, folder, prior, json.loads(output.stdout))
         if not recommended(json.loads(output.stdout), attempt, int(time.time()*1000), retry_diagnosis(prior)):
             return declined
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError,
@@ -427,7 +533,7 @@ def refresh(config, prepare_only=False, retry_attempt=None, follow_config=None):
         finally:
             record_health(folder, dict(health, finishedAt=int(time.time()*1000)))
             if (follow_config and not prepare_only and retry_attempt is None
-                    and health['status'] == 'failed'):
+                    and health['status'] in ('failed', 'tv_offline')):
                 try:
                     start_followup(config, follow_config, health)
                 except (OSError, ValueError, RuntimeError):
