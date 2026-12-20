@@ -249,3 +249,38 @@ class ForecastRetryTests(unittest.TestCase):
         self.assertEqual(row['stage'], 'watch_time')
         self.assertNotIn('private', json.dumps(row))
         self.assertFalse((self.folder/'retry.json').exists())
+
+    def test_offline_expiry_refresh_requires_same_edition_and_single_claim(self):
+        path, watch = self.follow_fixture()
+        a = self.attempt
+        edition = dict(publishedAt=a-39600000, expiresAt=a+3600000)
+        prior = dict(edition, contract='forecast.health/v1', status='tv_offline', stage='connection',
+                     attemptedAt=a, finishedAt=a+5000, digest='b'*64)
+        video.atomic_json(self.health, prior)
+        watch['gaps'] = 0
+        b = watch['broadcast']
+        b.update(edition, status='expiry_risk')
+        b['recovery']['recommendedFor'] = 'expiry_risk'
+        with patch.object(video.subprocess, 'run') as query:
+            for obj, key in [(watch, 'gaps'), (b, 'publishedAt'), (b['recovery'], 'recommendedAttempt')]:
+                obj[key] += 1
+                query.return_value.stdout = self.follow_output(watch)
+                self.assertEqual(video.follow_attempt(path, a)['status'], 'retry_declined')
+                obj[key] -= 1
+            self.run_refresh.assert_not_called()
+            query.return_value.stdout = self.follow_output(watch)
+            self.assertEqual(video.follow_attempt(path, a)['status'], 'published')
+            self.assertEqual(video.private_receipt(self.health)['retryOf'], a)
+            video.atomic_json(self.health, prior)
+            self.assertEqual(video.follow_attempt(path, a)['status'], 'retry_declined')
+            self.run_refresh.assert_called_once()
+
+    def test_published_followup_bounded_to_near_expiry(self):
+        path, _ = self.follow_fixture()
+        a = self.attempt
+        prior = dict(status='published', stage='delivery', attemptedAt=a, digest='b'*64)
+        with patch.object(video.subprocess, 'Popen') as launch:
+            for remaining in (43200000, 3600000):
+                video.start_followup(self.config, path, dict(prior, publishedAt=a+remaining-43200000,
+                                                             expiresAt=a+remaining))
+            launch.assert_called_once()
