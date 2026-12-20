@@ -291,17 +291,31 @@ def retry_diagnosis(row):
     }.get((str(row.get('stage')), str(row.get('reason'))))
 
 
-def claim_retry(folder, attempt, now):
+def freshness_candidate(row):
+    # Local ceiling only. SRE decides the lead time and whether to recommend.
+    a, published, expiry = (row.get(k) for k in ('attemptedAt', 'publishedAt', 'expiresAt'))
+    return ((row.get('status'), row.get('stage')) in
+            (('tv_offline', 'connection'), ('published', 'delivery'))
+            and 'retryOf' not in row and all(type(x) is int and x > 0 for x in (a, published, expiry))
+            and expiry == published + MAX_AGE * 1000 and a < expiry <= a + 2 * 3600000
+            and bool(re.fullmatch('[0-9a-f]{64}', str(row.get('digest', '')))))
+
+
+def claim_retry(folder, attempt, now, freshness=None):
     # Called under refresh.lock. Persist the high-water mark BEFORE acquisition.
     # A crash or a missing completion receipt never permits replay.
     prior = private_receipt(folder/'health.json')
     finished = prior.get('finishedAt')
-    if (prior.get('contract') != 'forecast.health/v1' or prior.get('status') != 'failed'
+    if freshness is None:
+        eligible = prior.get('status') == 'failed' and retry_diagnosis(prior)
+    else:
+        expected, deadline = freshness
+        eligible = now < deadline and prior == expected and freshness_candidate(prior)
+    if (prior.get('contract') != 'forecast.health/v1' or not eligible
             or prior.get('retryOf') is not None or type(attempt) is not int or attempt <= 0
             or type(prior.get('attemptedAt')) is not int or prior['attemptedAt'] != attempt
             or type(finished) is not int or finished < attempt or now - finished < 600_000
-            or now - attempt >= 3_600_000
-            or not retry_diagnosis(prior)):
+            or now - attempt >= 3_600_000):
         return False
     return persist_claim(folder, attempt, now)
 
@@ -454,7 +468,7 @@ def reconcile_cache(adb, folder, value, health, deadline):
 def start_followup(config, config_path, health):
     policy = config['weather_video']
     delay = policy.get('sre_followup_seconds')
-    source = policy.get('allow_source_retry') is True and retry_diagnosis(health)
+    source = policy.get('allow_source_retry') is True and (retry_diagnosis(health) or freshness_candidate(health))
     if (type(delay) is not int or not 600 <= delay <= 3300
             or not (source or device_candidate(config, health))):
         return
@@ -526,7 +540,9 @@ def evaluate_followup(config_path, attempt, trace):
         device = device_candidate(config, prior)
         source = (policy.get('allow_source_retry') is True and prior.get('status') == 'failed'
                   and retry_diagnosis(prior))
-        if prior.get('attemptedAt') != attempt or 'retryOf' in prior or not (device or source):
+        fresh = (policy.get('enabled') is True and policy.get('allow_source_retry') is True
+                 and freshness_candidate(prior))
+        if prior.get('attemptedAt') != attempt or 'retryOf' in prior or not (device or source or fresh):
             return declined
         remaining = prior['finishedAt']/1000 + delay - time.time()
         if remaining > delay or remaining < -180:
@@ -542,18 +558,38 @@ def evaluate_followup(config_path, attempt, trace):
         if json.loads(config_path.read_text()) != config:
             return declined
         trace['stage'] = 'watch'
-        if device:
+        if fresh:
+            result = json.loads(output.stdout)
+            watch = json.loads(result['data']['sreData']['watch']['records'][0]['data']['recordJSON'])
+            b = watch['broadcast']
+            d = b.get('recovery') or {}
+            now = int(time.time()*1000)
+            if b['status'] in ('expiry_risk', 'edition_expired'):
+                if (watch.get('gaps') != 0 or b['publishedAt'] != prior['publishedAt']
+                        or b['expiresAt'] != prior['expiresAt'] or d.get('recommendedFor') != b['status']
+                        or not recommended(result, attempt, now, b['status'])):
+                    return declined
+                stamp = int(watch_time(watch['checked']).timestamp()*1000)
+                freshness = (prior, min(stamp+180000, d['validUntil']))
+                trace['stage'] = 'freshness'
+            elif not device:
+                return declined
+            else:
+                fresh = False
+        if device and not fresh:
             return device_check(config_path, config, folder, prior, json.loads(output.stdout), trace)
-        if not recommended(json.loads(output.stdout), attempt, int(time.time()*1000), retry_diagnosis(prior)):
+        if not fresh and not recommended(json.loads(output.stdout), attempt, int(time.time()*1000), retry_diagnosis(prior)):
             return declined
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError,
             OverflowError, subprocess.SubprocessError):
         return declined
+    if fresh:
+        return refresh(config, retry_attempt=attempt, freshness=freshness)
     trace['stage'] = 'source'
     return refresh(config, retry_attempt=attempt)
 
 
-def refresh(config, prepare_only=False, retry_attempt=None, follow_config=None):
+def refresh(config, prepare_only=False, retry_attempt=None, follow_config=None, freshness=None):
     if not config.get('weather_video', {}).get('enabled'): return dict(status='disabled')
     if socket.gethostname() != config['owner_host']: raise RuntimeError('forecast_wrong_host')
     folder = Path(config['state_dir']).expanduser()/'weather-video'; folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -564,7 +600,7 @@ def refresh(config, prepare_only=False, retry_attempt=None, follow_config=None):
                       stage='acquisition', status='running')
         if retry_attempt is not None:
             if (prepare_only or config['weather_video'].get('allow_source_retry') is not True
-                    or not claim_retry(folder, retry_attempt, health['attemptedAt'])):
+                    or not claim_retry(folder, retry_attempt, health['attemptedAt'], freshness)):
                 return dict(status='retry_declined')
             health['retryOf'] = retry_attempt
         record_health(folder, health)
@@ -579,7 +615,7 @@ def refresh(config, prepare_only=False, retry_attempt=None, follow_config=None):
         finally:
             record_health(folder, dict(health, finishedAt=int(time.time()*1000)))
             if (follow_config and not prepare_only and retry_attempt is None
-                    and health['status'] in ('failed', 'tv_offline')):
+                    and health['status'] in ('failed', 'tv_offline', 'published')):
                 try:
                     start_followup(config, follow_config, health)
                 except (OSError, ValueError, RuntimeError):
