@@ -229,3 +229,23 @@ class ForecastRetryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 video.reconcile_cache(adb, self.folder, value, {}, self.attempt+2000000)
             publish.assert_not_called()
+
+    def test_watch_timestamp_variable_fraction(self):
+        for digits in ('1', '12', '123', '1234', '12345', '123456', '123456789'):
+            stamp = '2026-12-20T00:58:05.' + digits + 'Z'
+            self.assertEqual(video.watch_time(stamp).microsecond, int((digits+'000000')[:6]))
+        for stamp in ('2026-12-20T00:58:05.12345', '2026-12-20T00:58:05.1234567890Z'):
+            with self.assertRaises(ValueError):
+                video.watch_time(stamp)
+
+    def test_decline_receipt_without_claim_or_private_text(self):
+        path, watch = self.device_fixture()
+        watch['checked'] = 'private-invalid-time'
+        with patch.object(video.subprocess, 'run') as query:
+            query.return_value.stdout = self.follow_output(watch)
+            self.assertEqual(video.follow_attempt(path, self.attempt)['status'], 'retry_declined')
+        row = video.private_receipt(self.folder/'followup.json')
+        self.assertEqual(row['attempt'], self.attempt)
+        self.assertEqual(row['stage'], 'watch_time')
+        self.assertNotIn('private', json.dumps(row))
+        self.assertFalse((self.folder/'retry.json').exists())
