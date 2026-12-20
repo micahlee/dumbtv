@@ -45,6 +45,15 @@ func poses(_ image: CGImage) -> [FacePose] {
                  roll: $0.roll?.doubleValue)
     }
 }
+func uprightOutdoorScene(_ image: CGImage) -> Bool {
+    guard hasSkyAboveScene(raster(image, width: 64, height: 64), size: 64) else { return false }
+    let request = VNClassifyImageRequest()
+    guard (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil,
+          let labels = request.results else { return false }
+    return ["outdoor", "sky"].allSatisfy { label in
+        labels.contains { $0.identifier == label && $0.confidence >= 0.75 }
+    }
+}
 func properties(_ path: String) -> NSDictionary {
     guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) else { fail() }
@@ -74,8 +83,14 @@ if [3, 4].contains(args.count) && args[1] == "--fingerprint" {
     let tag = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
     var mode = reviewed == "pixels" ? "pixels" : "metadata"
     if reviewed == "automatic" && [3, 6, 8].contains(tag) {
-        mode = orientationMode(tag:tag, raw:poses(thumbnail(args[2], maximum:1200, mode:"pixels")),
-                               metadata:poses(thumbnail(args[2], maximum:1200)))
+        let raw = thumbnail(args[2], maximum:1200, mode:"pixels")
+        let rotatedFaces = poses(thumbnail(args[2], maximum:1200))
+        mode = orientationMode(tag:tag, raw:poses(raw), metadata:rotatedFaces)
+        if mode == "metadata",
+           needsSkyCheck(tag:tag, width:raw.width, height:raw.height, metadata:rotatedFaces),
+           uprightOutdoorScene(raw) {
+            mode = "pixels"
+        }
     }
     let image = thumbnail(args[2], maximum: 256, mode:mode)
     let tiff = props[kCGImagePropertyTIFFDictionary] as? NSDictionary

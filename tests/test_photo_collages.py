@@ -134,6 +134,16 @@ class PhotoCollageTest(unittest.TestCase):
         self.assertEqual(collages.page_title([entry,dict(taken=dt.date(2008,11,5))]),
                          'November 5 · Through the years')
 
+    def test_scene_policy_revisits_only_possible_stale_quarter_turns(self):
+        old = fp(width=256, height=192)
+        self.assertTrue(collages.needs_analysis(old, 'automatic'))
+        for unchanged in [dict(old, width=192, height=256), dict(old, orientationMode='pixels'),
+                          dict(old, orientationPolicy=collages.ORIENTATION_POLICY)]:
+            self.assertFalse(collages.needs_analysis(unchanged, 'automatic'))
+        reviewed = dict(old, orientationOverride='metadata')
+        self.assertFalse(collages.needs_analysis(reviewed, 'metadata'))
+        self.assertTrue(collages.needs_analysis(reviewed, 'automatic'))
+
     def test_old_analysis_recomputes_without_invalidating_published_index(self):
         with tempfile.TemporaryDirectory() as directory:
             state=Path(directory);entries=[]
@@ -310,6 +320,30 @@ precondition(orientationMode(tag:3,raw:[upright],metadata:[upright]) == "metadat
 precondition(orientationMode(tag:6,raw:[weak],metadata:[sideways]) == "metadata")
 precondition(orientationMode(tag:8,raw:[],metadata:[]) == "metadata")
 precondition(orientationMode(tag:2,raw:[upright],metadata:[]) == "metadata")
+for tag in [6, 8] {
+    precondition(needsSkyCheck(tag:tag,width:300,height:400,metadata:[]))
+    precondition(!needsSkyCheck(tag:tag,width:400,height:300,metadata:[]))
+    precondition(!needsSkyCheck(tag:tag,width:300,height:400,metadata:[upright]))
+}
+for tag in [1, 2, 3, 4, 5, 7] {
+    precondition(!needsSkyCheck(tag:tag,width:300,height:400,metadata:[]))
+}
+func scene(_ sky: (Int,Int) -> Bool) -> Bool {
+    var bytes = [UInt8]()
+    for y in 0..<16 {
+        for x in 0..<16 {
+            bytes += sky(x,y) ? [40,150,230,255] : [100,90,80,255]
+        }
+    }
+    return hasSkyAboveScene(bytes,size:16)
+}
+precondition(scene { _,y in y < 6 })
+precondition(!scene { _,y in y > 9 })
+precondition(!scene { x,_ in x < 6 })
+precondition(!scene { x,_ in x > 9 })
+precondition(!scene { _,_ in true })
+precondition(!scene { _,_ in false })
+precondition(!scene { x,y in y < 4 || x < 4 })
 for aspects: [CGFloat] in [[0.5,0.7],[2,1.3],[0.5,0.6,1.7],[0.5,0.6,0.7,0.8],[2,1.4,1.6,1.5],[0.6,2,1.5,1.8]] {
     for seed in UInt64(0)..<100 {
         for p in scrapbookLayout(aspects, seed:seed) {

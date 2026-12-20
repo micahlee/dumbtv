@@ -9,6 +9,20 @@ import subprocess
 import time
 
 VERSION = 2
+ORIENTATION_POLICY = 2
+
+
+def needs_analysis(previous, reviewed):
+    if (not isinstance(previous, dict) or previous.get('version') != VERSION
+            or previous.get('orientationOverride', 'automatic') != reviewed):
+        return True
+    # Only a landscape result could be a rotated portrait. Preserve the rest
+    # of the existing cache, especially the expensive face-pose checks.
+    if (reviewed != 'automatic' or previous.get('orientationMode') != 'metadata'
+            or previous.get('orientationPolicy') == ORIENTATION_POLICY):
+        return False
+    fp = fingerprint(previous)
+    return fp['width'] > fp['height']
 
 
 def atomic_json(path, value):
@@ -184,10 +198,10 @@ def prepare(config, state, entries, kind):
             continue
         hashes.add(sha)
         reviewed = overrides.get(sha, 'automatic')
-        if (not isinstance(analysis.get(sha), dict) or analysis[sha].get('version') != VERSION
-                or analysis[sha].get('orientationOverride', 'automatic') != reviewed):
+        if needs_analysis(analysis.get(sha), reviewed):
             args = ('--fingerprint', entry['source']) + ((reviewed,) if reviewed != 'automatic' else ())
-            analysis[sha] = dict(fingerprint(native(helper, *args)), orientationOverride=reviewed)
+            analysis[sha] = dict(fingerprint(native(helper, *args)), orientationOverride=reviewed,
+                                 orientationPolicy=ORIENTATION_POLICY)
         fp = fingerprint(analysis[sha])
         if any(same_photo(fp, other['fingerprint']) for other in unique):
             duplicates += 1

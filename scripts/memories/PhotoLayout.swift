@@ -17,6 +17,40 @@ func orientationMode(tag: Int, raw: [FacePose], metadata: [FacePose]) -> String 
     let evidence = upright(raw, degrees: 30)
     return evidence > 0 && upright(metadata, degrees: 45) < evidence * 0.35 ? "pixels" : "metadata"
 }
+// Restrict the scene fallback to possible double rotations. A detected
+// upright face in the camera's rendering always vetoes a scene-only change.
+func needsSkyCheck(tag: Int, width: Int, height: Int, metadata: [FacePose]) -> Bool {
+    guard [6, 8].contains(tag), height > width else { return false }
+    return !metadata.contains { face in
+        guard face.confidence >= 0.5 else { return false }
+        guard let roll = face.roll else { return true }
+        return abs(roll) <= .pi / 4
+    }
+}
+
+// Vision recognizes sky even in sideways scenes. Require a broad band of
+// blue across the top of the raw image, clearly stronger than either side.
+// The raster is square, top row first, sRGB with four bytes per pixel.
+func hasSkyAboveScene(_ rgba: [UInt8], size: Int) -> Bool {
+    guard size >= 4, size % 4 == 0, rgba.count == size * size * 4 else { return false }
+    let band = size / 4
+    var top = 0, bottom = 0, left = 0, right = 0
+    for y in 0..<size {
+        for x in 0..<size {
+            let i = (y * size + x) * 4
+            let r = Int(rgba[i]), g = Int(rgba[i+1]), b = Int(rgba[i+2])
+            guard b > 125, b - r > 35, b - g > 12, g > r else { continue }
+            if y < band { top += 1 }
+            if y >= size - band { bottom += 1 }
+            if x < band { left += 1 }
+            if x >= size - band { right += 1 }
+        }
+    }
+    let area = size * band
+    return top * 100 >= 65 * area && bottom * 100 <= 15 * area
+        && (top - max(left, right)) * 100 >= 20 * area
+}
+
 struct PrintPlacement {
     let index: Int, center: CGPoint, size: CGSize, angle: CGFloat
     var bounds: CGRect {
