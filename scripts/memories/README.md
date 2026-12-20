@@ -36,9 +36,15 @@ placements; a little frame overlap is intentional. Existing useful IPTC/TIFF
 captions appear in handwriting with the actual year/date. Camera boilerplate,
 filenames, links and copyright strings are discarded; missing captions use just
 the date. Page titles use shared capture dates, never guessed names or occasions.
-For rotation tags 3/6/8, the Mini can correct stale EXIF only when strong upright
-face-pose evidence supports the raw pixels and the metadata transform does not.
-No clear evidence means metadata wins; mirrored tags are preserved. For a visually
+During each refresh the Mini checks new photos for stale rotation tags (3/6/8)
+using upright face poses. For quarter turns (6/8) on already portrait-shaped
+pixels, a second check can catch outdoor scenes without a clear face. It requires
+high confidence in both outdoor and sky labels, a wide blue band at the top
+of the original, little blue at the bottom and weaker blue coverage on both
+sides. An upright face in the tagged view vetoes this fallback. Overcast or
+ambiguous scenes can still need review. The Mini caches the decision locally
+and revisits older automatic landscape results once. Mirrored tags are preserved.
+For a visually
 reviewed exception, `photo_orientation_overrides` maps the original file's SHA256
 to `pixels` or `metadata` in the private Mini configuration. It affects only that
 exact file, recomputes its fingerprint and page, and removal restores automatic
