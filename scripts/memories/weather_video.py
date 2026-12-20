@@ -342,7 +342,17 @@ def device_candidate(config, prior):
             and prior.get('stage') == 'connection' and 'retryOf' not in prior)
 
 
-def device_check(config_path, config, folder, prior, output):
+def watch_time(text):
+    # Go RFC3339Nano drops trailing zeros. System Python 3.9 accepts only
+    # three or six fractional digits. Keep the timezone and truncate below us.
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)', text)
+    if not match:
+        raise ValueError('invalid_watch_time')
+    base, digits, zone = match.groups()
+    return dt.datetime.fromisoformat(base+'.'+(digits or '').ljust(6, '0')[:6]+zone.replace('Z', '+00:00'))
+
+
+def device_check(config_path, config, folder, prior, output, trace):
     # Never turn a recommendation into a new download, wake or retry chain.
     declined = dict(status='retry_declined')
     if output.get('errors'):
@@ -351,10 +361,12 @@ def device_check(config_path, config, folder, prior, output):
     if len(rows) != 1 or rows[0]['revision'] <= 0:
         return declined
     watch = json.loads(rows[0]['data']['recordJSON'])
-    checked = dt.datetime.fromisoformat(watch['checked'].replace('Z', '+00:00'))
+    trace['stage'] = 'watch_time'
+    checked = watch_time(watch['checked'])
     if checked.tzinfo is None:
         return declined
     stamp = int(checked.timestamp()*1000)
+    trace['stage'] = 'recommendation'
     b = watch['broadcast']
     r = b['recovery']
     d = r['device']
@@ -369,8 +381,10 @@ def device_check(config_path, config, folder, prior, output):
             and d['digest'] == prior['digest'] and d['publishedAt'] == b['publishedAt'] == prior['publishedAt']
             and b['expiresAt'] == prior['expiresAt'] == prior['publishedAt'] + 43200000):
         return declined
+    trace['stage'] = 'lock'
     with (folder/'refresh.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        trace['stage'] = 'cache'
         value = private_receipt(folder/'forecast.json')
         name = value['file']
         if (not NAME.fullmatch(name) or name[9:-4] != prior['digest']
@@ -380,11 +394,16 @@ def device_check(config_path, config, folder, prior, output):
                 or not valid_cache(folder/name, name)):
             return declined
         now = int(time.time()*1000)
+        trace["stage"] = "freshness"
         deadline = min(stamp+180000, d['until'], a+3600000, value['expiresAt'])
         if (not stamp <= now < deadline or now-prior['finishedAt'] < 600000
                 or json.loads(config_path.read_text()) != config
-                or private_receipt(folder/'health.json') != prior or not persist_claim(folder, a, now)):
+                or private_receipt(folder/'health.json') != prior):
             return declined
+        trace['stage'] = 'claim'
+        if not persist_claim(folder, a, now):
+            return declined
+        trace['stage'] = 'device'
         health = dict(prior, attemptedAt=now, retryOf=a, status='running')
         del health['finishedAt']
         record_health(folder, health)
@@ -454,7 +473,7 @@ def recommended(result, attempt, now, diagnosis):
     if len(rows) != 1 or rows[0]['revision'] <= 0:
         return False
     watch = json.loads(rows[0]['data']['recordJSON'])
-    checked = dt.datetime.fromisoformat(watch['checked'].replace('Z', '+00:00'))
+    checked = watch_time(watch['checked'])
     if checked.tzinfo is None:
         return False
     checked_ms = int(checked.timestamp()*1000)
@@ -471,6 +490,29 @@ def recommended(result, attempt, now, diagnosis):
 
 
 def follow_attempt(config_path, attempt):
+    trace = dict(contract='forecast.followup/v1', attempt=attempt, stage='query')
+    try:
+        return evaluate_followup(config_path, attempt, trace)
+    finally:
+        folder = trace.pop('folder', None)
+        if folder is not None:
+            # Diagnostics only. Never authorization or proof of a successful action.
+            temp = None
+            try:
+                trace['checkedAt'] = int(time.time()*1000)
+                with tempfile.NamedTemporaryFile(dir=folder, mode='w', delete=False) as stream:
+                    temp = Path(stream.name)
+                    json.dump(trace, stream)
+                temp.replace(folder/'followup.json')
+            except OSError:
+                if temp is not None:
+                    try:
+                        temp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+
+def evaluate_followup(config_path, attempt, trace):
     declined = dict(status='retry_declined')
     try:
         config = json.loads(config_path.read_text())
@@ -490,20 +532,24 @@ def follow_attempt(config_path, attempt):
         if remaining > delay or remaining < -180:
             return declined
         time.sleep(max(0, remaining))
+        trace['folder'] = folder
         # Only a fixed read. No commands, paths or arguments from watch data.
         query = '{sreData{watch(first:2){records{revision data{recordJSON}}}}}'
         output = subprocess.run([str(Path.home()/'.local/bin/axon'), 'data', 'query',
                                  '--home', str(Path.home()/'.axon/resources'), '--query', query],
                                 capture_output=True, check=True, timeout=30)
+        trace['stage'] = 'config'
         if json.loads(config_path.read_text()) != config:
             return declined
+        trace['stage'] = 'watch'
         if device:
-            return device_check(config_path, config, folder, prior, json.loads(output.stdout))
+            return device_check(config_path, config, folder, prior, json.loads(output.stdout), trace)
         if not recommended(json.loads(output.stdout), attempt, int(time.time()*1000), retry_diagnosis(prior)):
             return declined
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError,
             OverflowError, subprocess.SubprocessError):
         return declined
+    trace['stage'] = 'source'
     return refresh(config, retry_attempt=attempt)
 
 

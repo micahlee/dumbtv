@@ -310,3 +310,8 @@ and only publishes to an awake TV. Standby and unknown power defer delivery.
 The owner checks both file hashes and never downloads another clip on this
 path. Remove allow_device_recheck to disable it. The next ordinary sync
 remains independent.
+
+After the follow-up delay, followup.json records the original attempt,
+last evaluation stage and observation time. It contains no watch payload
+or exception text. A stage only identifies where evaluation reached.
+Use retry.json and health.json for claim and completion evidence.
