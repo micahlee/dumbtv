@@ -42,6 +42,15 @@ class PhotoCollageTest(unittest.TestCase):
         for bad in [dict(fp(), colorGrid=[]), dict(fp(), differenceHash='bad'), dict(fp(), version=0)]:
             with self.assertRaises(RuntimeError): collages.fingerprint(bad)
 
+    def test_burst_filter_requires_same_date_and_similar_color_and_shape(self):
+        a = dict(fp(), colorGrid=[30, 90, 160] * 64)
+        b = dict(fp(key='burst', difference='00000000000000ff'), colorGrid=[40, 95, 170] * 64)
+        self.assertTrue(collages.same_photo(a, b, same_day=True))
+        self.assertFalse(collages.same_photo(a, b))
+        self.assertFalse(collages.same_photo(a, dict(b, colorGrid=[120, 10, 40]*64), True))
+        self.assertFalse(collages.same_photo(a, dict(b, differenceHash='ffffffffffffffff'), True))
+        self.assertFalse(collages.same_photo(fp(), fp(key='dark', difference='0000000000000003'), True))
+
     def test_duplicate_files_and_matching_pixels_are_removed_before_packing(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory); entries = []

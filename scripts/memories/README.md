@@ -14,6 +14,36 @@ Fallback captions show the actual photo date instead of claiming “On this day.
 The TV reselects on every slide, including across midnight. Images fit without
 cropping and change every 15 seconds; a clock and capture year/date are overlaid.
 
+## Checking playback
+
+Daily Review, preview and the screensaver share a daily shuffle. A new round
+starts after the available pages have been shown or skipped as unreadable.
+Changing the index may introduce new page IDs, even for familiar photos.
+Interrupting a page before confirmation leaves it eligible for another turn.
+
+The TV keeps up to 1,000 confirmations in its app folder, replacing the
+previous day's history on the first confirmed page of the next local day.
+The first line is the local date. Each tab-separated row contains Unix time
+in milliseconds, a round-start flag (1 or 0) and the page filename. The
+launcher waits for a fully opaque draw and checks visibility and window focus
+again one second later. This records page presentation, not viewer attention.
+Play continues in memory if the storage write fails. There is no upload.
+
+On the configured TV's authenticated ADB connection, count distinct confirmed
+pages and repeats with the following command. Check the printed date and count
+only retained rows. A missing file means there is no recorded evidence yet.
+
+```sh
+adb shell cat /sdcard/Android/data/tv.dumbtv.home/files/memories/playback.tsv |
+  tr -d '\r' | awk 'NR==1 {print $0} NF==3 {if (!seen[$3]++) unique++; total++}
+    END {if (total) print unique, "distinct pages,", total-unique, "repeat presentations"}'
+```
+
+For individual page checks, compare the third column against the active
+`memories/index.txt` and the matching Mini `collage-memories.json` keys.
+Keep these records private. A page that has rotated out of the index may
+no longer have a matching local manifest.
+
 ## Mac refresh owner
 
 ### Collages and duplicate photos
@@ -23,8 +53,11 @@ collages before transfer. This requires `suitable_only: true`. Existing people/
 place filtering runs on each original first. The native `memory-collage` helper
 then fingerprints eligible originals, removes exact files and normalized-pixel
 copies, and conservatively matches re-encodes using aspect ratio, a difference
-hash and a strict color-layout comparison. It does not broadly merge photos of
-the same people or place. Heavily edited/cropped copies may remain distinct.
+hash and a strict color-layout comparison. For shots taken on the same full
+date it also suppresses similar bursts when aspect, structure and color layout
+agree and the image has enough contrast. The first match stays. Similar but
+distinct poses may be suppressed and cropped copies may still get through.
+This changes only selection for the TV. Source files remain untouched.
 Fingerprints and source paths remain private on the Mini; only JPEG pages and
 the safe slideshow index reach the TV.
 

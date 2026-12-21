@@ -85,17 +85,22 @@ def photo_caption(entry, kind):
     return description + ' · ' + date if description else date
 
 
-def same_photo(a, b):
+def same_photo(a, b, same_day=False):
     if a['pixelHash'] == b['pixelHash']:
         return True
     aspect_a, aspect_b = a['width'] / a['height'], b['width'] / b['height']
     if abs(aspect_a - aspect_b) / max(aspect_a, aspect_b) > .01:
         return False
-    if bin(int(a['differenceHash'], 16) ^ int(b['differenceHash'], 16)).count('1') > 1:
+    distance = bin(int(a['differenceHash'], 16) ^ int(b['differenceHash'], 16)).count('1')
+    if distance > (14 if same_day else 1):
         return False
-    # A strict color-layout match prevents flat/dark dHash collisions and avoids
-    # broadly merging different photos of the same person or scene.
-    return math.sqrt(sum((x-y)**2 for x, y in zip(a['colorGrid'], b['colorGrid'])) / 192) <= 2.5
+    rms = math.sqrt(sum((x-y)**2 for x, y in zip(a['colorGrid'], b['colorGrid'])) / 192)
+    if distance <= 1 and rms <= 2.5:
+        return True
+    # Similar bursts on the same full capture date only. Flat or very dark
+    # scenes have little structure, so keep the strict match for those.
+    return same_day and rms <= 18 and all(
+        max(grid) - min(grid) >= 64 for grid in (a['colorGrid'], b['colorGrid']))
 
 
 def groups(entries):
@@ -203,7 +208,8 @@ def prepare(config, state, entries, kind):
             analysis[sha] = dict(fingerprint(native(helper, *args)), orientationOverride=reviewed,
                                  orientationPolicy=ORIENTATION_POLICY)
         fp = fingerprint(analysis[sha])
-        if any(same_photo(fp, other['fingerprint']) for other in unique):
+        if any(same_photo(fp, other['fingerprint'], entry['taken'] == other['taken'])
+               for other in unique):
             duplicates += 1
             continue
         unique.append(dict(entry, fingerprint=fp, sourceSHA256=sha))
