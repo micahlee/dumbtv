@@ -59,11 +59,29 @@ def home_forecast(report, now, zone):
     days = [period(p) for day in report["days"][:8] for p in day["periods"][:4]]
     hours = [period(p) for p in report["hours"][:168]]
     by_time = {(h["start"], h["end"]): h for h in hours}
+    # Detailed wind periods can end after three hours. The unified feed
+    # carries its own NWS summary and probability across the longer horizon.
     for row in blend["hours"]:
         start, end = epoch(row["start"]), epoch(row["end"])
         h = by_time.get((start, end))
         t = row.get("temperatureC")
-        if h is None or end-start != 3600000 or not t:
+        if end-start != 3600000:
+            continue
+        if h is None:
+            nws = row.get("nwsTemperatureC")
+            if not t and not number(nws, -100, 65):
+                continue
+            day = next((p for p in days if p["start"] <= start < p["end"]), None)
+            if day is None:
+                continue
+            rain = row.get("nwsProbabilityPercent")
+            h = dict(start=start, end=end, day=day["day"], wind="",
+                     condition=text(row.get("summary"), 100),
+                     rain=rain if number(rain, 0, 100) else None)
+            if not t:
+                h["temperature"] = round(nws*1.8+32)
+            by_time[start, end] = h
+        if not t:
             continue
         count = t["sources"]
         if (type(count) is not int or not 1 <= count <= 3
@@ -72,6 +90,7 @@ def home_forecast(report, now, zone):
             raise ValueError("range_invalid")
         h.update(temperature=round(t["mean"]*1.8+32), sources=count,
                  minimum=round(t["min"]*1.8+32), maximum=round(t["max"]*1.8+32))
+    hours = [by_time[key] for key in sorted(by_time)]
     if not any(h["start"] <= now < h["end"] for h in hours):
         raise ValueError("home_forecast_gap")
     return dict(label="Home", source="Axon", daily=days, hourly=hours, validUntil=until,

@@ -40,6 +40,24 @@ class ReviewWeatherTest(unittest.TestCase):
         self.assertTrue(result["reduced"])
         self.assertEqual(result["daily"][0]["temperature"], 32)
 
+    def test_short_detail_feed_does_not_truncate_the_blend(self):
+        raw = report()
+        later = (NOW + dt.timedelta(hours=10)).isoformat()
+        after = (NOW + dt.timedelta(hours=11)).isoformat()
+        end = (NOW + dt.timedelta(hours=12)).isoformat()
+        raw["days"][0]["periods"].append(dict(raw["hours"][0], start=later, end=end, isDaytime=False))
+        rows = raw["unified"]["hours"]
+        rows.extend([dict(start=after, end=end, nwsTemperatureC=0, summary="Cloudy"),
+                     dict(rows[0], start=later, end=after, summary="Clear", nwsProbabilityPercent=0)])
+        hours = weather.home_forecast(raw, MS, "UTC")["hourly"]
+        self.assertEqual(len(hours), 3)
+        self.assertEqual((hours[1]["temperature"], hours[1]["sources"], hours[1]["condition"]), (41, 2, "Clear"))
+        self.assertFalse(hours[1]["day"])
+        self.assertEqual(hours[1]["rain"], 0)
+        self.assertEqual(hours[2]["temperature"], 32)
+        self.assertIsNone(hours[2]["rain"])
+        self.assertNotIn("sources", hours[2])
+
     def test_freshness_location_and_bounds(self):
         for key, value in [("locationMode", "current"), ("validUntil", START)]:
             raw = report()
