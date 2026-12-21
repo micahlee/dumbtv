@@ -49,7 +49,6 @@ public final class DailyReview extends Activity {
     private FrameLayout stage;
     private MemoryFrame photoFrame;
     private View dashboardFocus;
-    private final MemoryDeck photoDeck = new MemoryDeck();
     private ReviewRotation interlude;
     private WeatherVideoFrame videoFrame;
     private boolean weatherEnabled, photosEnabled;
@@ -192,7 +191,7 @@ public final class DailyReview extends Activity {
             videoFrame = new WeatherVideoFrame(this, clip, this::videoFinished);
             stage.addView(videoFrame, new FrameLayout.LayoutParams(MATCH, MATCH));
         } else {
-            photoFrame = new MemoryFrame(this, photoDeck, true, () -> {
+            photoFrame = new MemoryFrame(this, true, () -> {
                 if (!resumed || interlude == null) return;
                 interlude.interact(SystemClock.uptimeMillis()); showPhase(ReviewRotation.REVIEW); schedulePhotos();
             });

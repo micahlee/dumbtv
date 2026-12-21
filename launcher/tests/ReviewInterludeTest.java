@@ -9,7 +9,7 @@ public final class ReviewInterludeTest {
     private static void check(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
     }
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         ReviewInterlude cycle = new ReviewInterlude(180000, 45000);
         cycle.resume(0);
         check(!cycle.tick(179999, true), "read the dashboard first");
@@ -40,11 +40,43 @@ public final class ReviewInterludeTest {
         for(int i=0;i<3;i++) {
             List<MemoryDates.Photo> next=deck.order(Arrays.asList(a,b,c));
             check(seen.add(next.get(0).file), "no repeated page before the deck is exhausted");
-            deck.shown(next.get(0).file);
+            deck.shown(next.get(0).file, i);
         }
         check(!deck.order(Arrays.asList(a,b,c)).isEmpty(), "next deck remains available");
         deck=new MemoryDeck(); deck.skip(a.file);
         check(deck.order(Arrays.asList(a,b)).get(0)==b, "unreadable pages do not strand readable pages");
+        java.io.File journal = java.io.File.createTempFile("playback", ".tsv");
+        try {
+            List<MemoryDates.Photo> pages = new java.util.ArrayList<>();
+            for (int i = 0; i < 14; i++)
+                pages.add(MemoryDates.parse(String.format(java.util.Locale.US, "2014-11-05_%016x_s.jpg", i)));
+            seen.clear();
+            String last = null;
+            for (int i = 0; i < 28; i++) {
+                deck = new MemoryDeck();
+                deck.open(journal, "2026-11-05");
+                List<MemoryDates.Photo> next = deck.order(pages);
+                check(next.size() == 14 - i % 14, "resume even across nine-page breaks");
+                if (i % 14 == 0) seen.clear();
+                String page = next.get(0).file;
+                check(!page.equals(last) && seen.add(page), "repeated across restart");
+                deck.shown(page, 1000L * i);
+                last = page;
+            }
+            check(java.nio.file.Files.readAllLines(journal.toPath()).size() == 29, "audit both rounds");
+            deck.open(journal, "2026-11-06");
+            deck.order(pages);
+            deck.skip(pages.get(0).file);
+            deck.shown(pages.get(1).file, 30000);
+            check(java.nio.file.Files.readAllLines(journal.toPath()).size() == 2, "day rollover, skip not logged");
+            MemoryDeck resumed = new MemoryDeck();
+            resumed.open(journal, "2026-11-06");
+            check(resumed.order(pages).size() == 13, "only confirmed pages persist");
+            java.nio.file.Files.write(journal.toPath(), Arrays.asList("2026-11-06", "broken"));
+            resumed = new MemoryDeck();
+            resumed.open(journal, "2026-11-06");
+            check(resumed.order(pages).size() == 14, "bad history cannot block photos");
+        } finally { journal.delete(); }
         System.out.println("ReviewInterludeTest passed: timed return, remote reset, lifecycle, missing cache and unique page deck");
     }
 }

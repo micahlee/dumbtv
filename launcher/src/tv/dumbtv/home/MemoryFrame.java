@@ -2,6 +2,7 @@ package tv.dumbtv.home;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.BitmapFactory;
 import android.os.Handler;
 import android.os.Looper;
@@ -28,7 +29,7 @@ import java.util.concurrent.Executors;
 /** Local, bounded-size JPEG cache. Never connects to the network or reads another app's files. */
 final class MemoryFrame extends FrameLayout {
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private static final ExecutorService io = Executors.newSingleThreadExecutor();
     private final FrameLayout pictures;
     private final ImageView[] images = new ImageView[2];
     private int activeImage = -1;
@@ -37,13 +38,25 @@ final class MemoryFrame extends FrameLayout {
     private final File root;
     private final boolean fullColor;
     private final Runnable tick = this::next;
-    private boolean stopped;
-    private final MemoryDeck deck;
+    private volatile boolean stopped;
+    private static final MemoryDeck deck = new MemoryDeck();
+    private String pendingPage, pendingDay;
+    private boolean confirming;
+    private final Runnable confirm = () -> {
+        confirming = false;
+        if (pendingPage == null || stopped || !isShown() || !hasWindowFocus()
+                || getWindowVisibility() != VISIBLE) return;
+        String file = pendingPage;
+        String date = pendingDay;
+        long time = System.currentTimeMillis();
+        pendingPage = null;
+        io.execute(() -> recordPage(date, file, time));
+    };
     private final boolean collagesOnly;
     private final Runnable unavailable;
 
     MemoryFrame(Context c) {
-        this(c, new MemoryDeck(), false, null);
+        this(c, false, null);
     }
 
     static boolean hasCollages(Context c) {
@@ -59,9 +72,9 @@ final class MemoryFrame extends FrameLayout {
         return false;
     }
 
-    MemoryFrame(Context c, MemoryDeck deck, boolean collagesOnly, Runnable unavailable) {
+    MemoryFrame(Context c, boolean collagesOnly, Runnable unavailable) {
         super(c);
-        this.deck = deck; this.collagesOnly = collagesOnly; this.unavailable = unavailable;
+        this.collagesOnly = collagesOnly; this.unavailable = unavailable;
         root = new File(Config.get(c).dir, "memories");
         fullColor = "full".equals(Config.get(c).get("memories.color", "compact"));
         setBackgroundColor(0xFF000000);
@@ -97,6 +110,9 @@ final class MemoryFrame extends FrameLayout {
                 }
             } catch (java.io.IOException ignored) { /* Keep the clock if refresh has not arrived. */ }
             Calendar today = Calendar.getInstance();
+            if (stopped) return;
+            String day = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(today.getTime());
+            deck.open(new File(root, "playback.tsv"), day);
             List<MemoryDates.Photo> photos = deck.order(MemoryDates.choose(all, today));
             Bitmap bitmap = null;
             MemoryDates.Photo selected = null;
@@ -121,7 +137,10 @@ final class MemoryFrame extends FrameLayout {
             ui.post(() -> {
                 if (stopped) { if (ready != null) ready.recycle(); return; }
                 if (photo != null) {
-                    showPage(ready); deck.shown(photo.file);
+                    cancelConfirmation();
+                    pendingPage = photo.file;
+                    pendingDay = day;
+                    showPage(ready);
                     clock.setTextColor(photo.scrapbook ? 0xFF383A38 : 0xFFFFFFFF);
                     clock.setShadowLayer(photo.scrapbook ? 0 : 6, 1, 1, 0xFF000000);
                     if (photo.scrapbook) caption.setText(""); // Factual dates are already on the paper and prints.
@@ -163,6 +182,7 @@ final class MemoryFrame extends FrameLayout {
                 if (t < 1f) ui.postDelayed(this, 16);
                 else {
                     old.setImageDrawable(null); old.setTranslationX(0); old.setAlpha(1f);
+                    invalidate();
                     next.setTranslationX(0); dissolve = null;
                 }
             }
@@ -170,10 +190,36 @@ final class MemoryFrame extends FrameLayout {
         ui.post(dissolve);
     }
 
+    private void recordPage(String day, String file, long time) {
+        deck.open(new File(root, "playback.tsv"), day);
+        deck.shown(file, time);
+    }
+
+    private void cancelConfirmation() {
+        ui.removeCallbacks(confirm);
+        confirming = false;
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused) cancelConfirmation();
+        else invalidate();
+    }
+
+    @Override protected void dispatchDraw(Canvas canvas) {
+        super.dispatchDraw(canvas);
+        if (!stopped && pendingPage != null && !confirming && hasWindowFocus()
+                && isShown() && getWindowVisibility() == VISIBLE
+                && images[activeImage].getAlpha() == 1f) {
+            confirming = true;
+            ui.postDelayed(confirm, 1000);
+        }
+    }
+
     void stop() {
         stopped = true;
         ui.removeCallbacksAndMessages(null);
-        io.shutdownNow();
+        pendingPage = null;
         dissolve = null;
         for (ImageView image : images) { image.setImageDrawable(null); image.setTranslationX(0); image.setAlpha(1f); }
     }
