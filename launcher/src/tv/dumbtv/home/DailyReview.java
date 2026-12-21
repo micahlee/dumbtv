@@ -304,15 +304,11 @@ public final class DailyReview extends Activity {
         header.addView(label("Daily Review", 20, WHITE));
         TextView date = label("   " + fmt(start, "EEEE, MMMM d"), 13, MUTED);
         header.addView(date, new LinearLayout.LayoutParams(0, WRAP, 1));
-        alertBanner = label("", 13, WHITE);
-        alertBanner.setPadding(dp(12), dp(6), dp(12), dp(6));
-        alertBanner.setMaxWidth(dp(480)); alertBanner.setMaxLines(2);
-        LinearLayout.LayoutParams alertLp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        alertLp.rightMargin = dp(12);
-        header.addView(alertBanner, alertLp);
         TextView back = button("Back to apps", this::finish); back.setPadding(dp(12), dp(7), dp(12), dp(7));
         header.addView(back);
         root.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
+        todayAlerts = alertRow();
+        tomorrowAlerts = alertRow();
         content = new LinearLayout(this);
         LinearLayout left = column();
         left.addView(weatherCard(start, end), new LinearLayout.LayoutParams(MATCH, WRAP));
@@ -337,28 +333,65 @@ public final class DailyReview extends Activity {
         agendaScroll.setActive(resumed);
     }
 
-    private TextView alertBanner, forecastSource;
+    private TextView todayAlerts, tomorrowAlerts, forecastSource;
 
-    private void updateWeatherStatus(JSONObject weather) {
-        long now = System.currentTimeMillis(), checked = weather.optLong("alertsCheckedAt");
-        boolean fresh = ReviewWeather.alertCurrent(now, checked, weather.optBoolean("alertsError"));
-        JSONObject first = null;
+    private TextView alertRow() {
+        TextView row = label("", 13, WHITE);
+        row.setPadding(dp(12), dp(5), dp(12), dp(5));
+        row.setMaxLines(2);
+        row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = dp(5);
+        root.addView(row, lp);
+        return row;
+    }
+
+    private void updateAlertRow(TextView row, JSONObject weather, long now, long start, String relative) {
+        long end = plusDays(start, 1);
+        String date = fmt(start, "yyyy-MM-dd");
+        JSONObject impact = null, first = null;
+        for (JSONObject day : objects(weather, "wyffDays")) {
+            if (ReviewWeather.impactOn(date, day.optString("date"), now, day.optLong("until"))) {
+                impact = day;
+                break;
+            }
+        }
         int count = 0;
         for (JSONObject alert : objects(weather, "alerts")) {
-            if (alert.optLong("expires") <= now || alert.optString("event").isEmpty()) continue;
+            if (!ReviewWeather.affectsDay(now, start, end, alert.optLong("effective"), alert.optLong("expires"))
+                    || alert.optString("event").isEmpty()) continue;
             if (first == null) first = alert;
             count++;
         }
-        alertBanner.setVisibility(first == null ? View.GONE : View.VISIBLE);
+        if (first == null && impact == null) { row.setVisibility(View.GONE); return; }
+        String line = relative + " · " + fmt(start, "EEEE") + "    ";
+        int color = 0xFF704509;
         if (first != null) {
+            boolean fresh = ReviewWeather.alertCurrent(now, weather.optLong("alertsCheckedAt"), weather.optBoolean("alertsError"));
             long effective = first.optLong("effective"), expires = first.optLong("expires");
-            String timing = effective > now ? " from " + fmt(effective, "EEE h:mm a")
-                    : " until " + fmt(expires, dayStart(expires) == dayStart(now) ? "h:mm a" : "EEE h:mm a");
-            alertBanner.setText((fresh ? "" : "Saved · ") + first.optString("event") + timing
-                    + (count > 1 ? "  +" + (count-1) : "") + "  ·  " + weather.optString("alertArea", "Local"));
-            alertBanner.setBackground(Ui.round(!fresh ? 0xFF5D4A35 : first.optInt("rank", 3) <= 1
-                    ? 0xFFA12339 : 0xFF80500B, dp(8)));
+            String timing = effective > now && effective >= start ? " from " + fmt(effective, "h:mm a")
+                    : " until " + fmt(expires, dayStart(expires) == start ? "h:mm a" : "EEE h:mm a");
+            line += (fresh ? "" : "Saved ") + "NWS · " + first.optString("event") + timing
+                    + (count > 1 ? "  +" + (count-1) : "") + " · " + weather.optString("alertArea", "Local");
+            if (!fresh) color = 0xFF5D4A35;
+            else if (first.optInt("rank", 3) <= 1) color = 0xFFA12339;
         }
+        if (impact != null) {
+            if (first != null) line += "     |     ";
+            if (weather.optBoolean("wyffSaved")) line += "Saved ";
+            line += "WYFF Impact Day";
+            if (!impact.optString("scope").isEmpty()) line += " · " + impact.optString("scope");
+            if (!impact.optString("detail").isEmpty()) line += " · " + impact.optString("detail");
+        }
+        row.setText(line);
+        row.setBackground(Ui.round(color, dp(8)));
+        row.setVisibility(View.VISIBLE);
+    }
+
+    private void updateWeatherStatus(JSONObject weather) {
+        long now = System.currentTimeMillis();
+        updateAlertRow(todayAlerts, weather, now, shownDay, "Today");
+        updateAlertRow(tomorrowAlerts, weather, now, plusDays(shownDay, 1), "Tomorrow");
         long fetched = weather.optLong("fetchedAt");
         boolean stale = ReviewWeather.stale(now, fetched, weather.optLong("hourlyIssuedAt"),
                 weather.optLong("validUntil"), !weather.optString("error").isEmpty());

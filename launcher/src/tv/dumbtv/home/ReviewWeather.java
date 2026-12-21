@@ -34,6 +34,14 @@ final class ReviewWeather {
                 || (validUntil > 0 ? now >= validUntil : issued <= 0 || now-issued > 21600000);
     }
 
+    static boolean affectsDay(long now, long start, long end, long effective, long expires) {
+        return effective > 0 && effective < end && expires > Math.max(Math.max(now, start), effective);
+    }
+
+    static boolean impactOn(String date, String marked, long now, long until) {
+        return date.equals(marked) && until > now;
+    }
+
     static boolean alertCurrent(long now, long checked, boolean error) {
         return !error && checked > 0 && checked <= now + 60000 && now-checked < 900000;
     }

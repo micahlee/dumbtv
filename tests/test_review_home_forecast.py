@@ -53,6 +53,27 @@ class ReviewWeatherTest(unittest.TestCase):
         raw["unified"]["hours"][0]["start"] = END
         self.assertEqual(weather.home_forecast(raw, MS, "UTC")["hourly"][0]["temperature"], 32)
 
+    def test_impact_dates_survive_short_forecasts_but_expire_and_clear(self):
+        raw = report()
+        config = dict(home_forecast=dict(home="fixture"))
+        mark = dict(scope="UPSTATE", detail="Rain", until=MS+60000)
+        raw["days"] = [dict(date=date, wyffImpact=mark) for date in ("2026-11-03", "2026-11-04")]
+        raw["guidanceOutdated"] = True
+        def refresh(old):
+            return weather.update(config, old, NOW, "UTC", lambda *_: dict(source="NWS"), None)
+        with patch.object(weather, "read_home", return_value=raw):
+            result = refresh({})
+            self.assertEqual([d["date"] for d in result["wyffDays"]], ["2026-11-03", "2026-11-04"])
+            self.assertFalse(result["wyffSaved"])
+            self.assertEqual(weather.impact_days(raw, MS+60000, "UTC"), [])
+            self.assertEqual(weather.impact_days(raw, MS, "America/New_York"), [])
+            raw["days"] = [dict(date="2026-11-03", summary="Impact Day")]
+            self.assertEqual(refresh(result)["wyffDays"], [])
+        with patch.object(weather, "read_home", side_effect=RuntimeError("offline")):
+            cached = refresh(result)
+            self.assertTrue(cached["wyffSaved"])
+            self.assertEqual(cached["wyffDays"], result["wyffDays"])
+
     def test_alert_priority_cancellations_and_early_end(self):
         def event(name, **kw):
             p = dict(event=name, effective=START, expires=END, status="Actual", messageType="Alert")

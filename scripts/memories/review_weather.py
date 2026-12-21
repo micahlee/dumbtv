@@ -1,4 +1,5 @@
 """Home forecast and point alerts. Export display fields only."""
+import datetime as dt
 import json
 import math
 import subprocess
@@ -101,16 +102,52 @@ def alerts(feed, now):
     return sorted(rows, key=lambda a: (a["rank"], a["expires"]))[:12]
 
 
+def impact_days(report, now, zone):
+    """Use only Axon Weather's dated station designation, never summary text."""
+    from daily_review import text
+    if (report.get("placeID") != "home" or report.get("timeZone") != zone
+            or report["unified"].get("locationMode") != "home"):
+        return []
+    result = []
+    for day in report["days"][:8]:
+        mark = day.get("wyffImpact")
+        if not isinstance(mark, dict) or type(mark.get("until")) is not int or mark["until"] <= now:
+            continue
+        try:
+            date = dt.date.fromisoformat(day["date"]).isoformat()
+        except (ValueError, TypeError, KeyError):
+            continue
+        result.append(dict(date=date, until=mark["until"], scope=text(mark.get("scope"), 40),
+                           detail=text(mark.get("detail"), 90)))
+    return result
+
+
 def update(config, old, now, zone, fallback, fetch):
     from daily_review import text
     ms = int(now.timestamp()*1000)
     try:
-        result = home_forecast(read_home(config["home_forecast"]), ms, zone)
+        report = read_home(config["home_forecast"])
+        impacts = impact_days(report, ms, zone)
+    except ERRORS:
+        report, impacts = None, None
+    try:
+        if report is None:
+            raise ValueError("home_unavailable")
+        result = home_forecast(report, ms, zone)
     except ERRORS:
         try:
             result = fallback(config, now)
         except ERRORS:
             result = dict(old, error="Weather refresh unavailable; showing saved forecast")
+    # A successful replacement edition can withdraw a designation. Never
+    # extend its original expiry if an independent read fails.
+    if config.get("home_forecast"):
+        result["wyffDays"] = impacts if impacts is not None else [
+            d for d in old.get("wyffDays", []) if d.get("until", 0) > ms]
+        result["wyffSaved"] = impacts is None
+    else:
+        result.pop("wyffDays", None)
+        result.pop("wyffSaved", None)
     if config.get("alerts"):
         try:
             lat, lon = config["latitude"], config["longitude"]

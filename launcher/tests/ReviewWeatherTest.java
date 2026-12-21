@@ -26,6 +26,15 @@ public final class ReviewWeatherTest {
         kind("Freezing Fog", ReviewWeather.Kind.FOG); kind("Haze", ReviewWeather.Kind.FOG);
         kind("Breezy", ReviewWeather.Kind.WIND); kind("Unavailable", ReviewWeather.Kind.UNKNOWN);
 
+        String wed = "2026-12-23";
+        if (ReviewWeather.impactOn("2026-12-22", wed, 100, 200)
+                || !ReviewWeather.impactOn(wed, wed, 100, 200)
+                || ReviewWeather.impactOn(wed, wed, 200, 200)) throw new AssertionError("dated Impact Day");
+        if (!ReviewWeather.affectsDay(5, 0, 24, 1, 30)
+                || !ReviewWeather.affectsDay(5, 24, 48, 1, 30)
+                || ReviewWeather.affectsDay(5, 24, 48, 1, 24)
+                || ReviewWeather.affectsDay(5, 0, 24, 24, 48)
+                || ReviewWeather.affectsDay(5, 0, 24, 1, 5)) throw new AssertionError("day boundaries");
         ReviewWeather.Hour blend = new ReviewWeather.Hour(0, HOUR, 41, null, "Clear", true, 2, 32, 50);
         ReviewWeather.Series band = new ReviewWeather.Series(Collections.singletonList(blend), 0, HOUR, 0);
         if (band.low > 32 || band.high < 50 || !blend.guidance().contains("32–50°")) throw new AssertionError("range");

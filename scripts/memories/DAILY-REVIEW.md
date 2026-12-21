@@ -90,8 +90,13 @@ Set `daily_review.weather.alerts` to true for NWS alerts at the configured
 latitude and longitude. Choose a point and label for the area you want monitored.
 The Mini checks weather every five minutes while running, reusing the calendar
 snapshot between hourly updates. The TV checks the cache every minute. The
-header prioritizes tornado warnings, other warnings, watches and then other
-events, showing the remaining count. Failed reads or checks at least 15 minutes
+dashboard shows a row for each affected local day (today and tomorrow).
+Each row prioritizes tornado warnings, other warnings, watches and then other
+events, showing the remaining count. Overlapping alerts appear on both days.
+With Home enabled, the same rows show Axon Weather’s dated WYFF Impact Day
+designation, region and available detail, independently of NWS alerts. An
+updated forecast can withdraw the designation. The TV checks its original
+expiry even offline and advances the day labels at local midnight. Failed reads or checks at least 15 minutes
 old mark retained alerts as saved. Expired events drop out even offline.
 The dashboard cannot replace emergency notifications. It never wakes the TV.
 
