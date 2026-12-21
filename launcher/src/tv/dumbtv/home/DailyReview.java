@@ -304,6 +304,12 @@ public final class DailyReview extends Activity {
         header.addView(label("Daily Review", 20, WHITE));
         TextView date = label("   " + fmt(start, "EEEE, MMMM d"), 13, MUTED);
         header.addView(date, new LinearLayout.LayoutParams(0, WRAP, 1));
+        alertBanner = label("", 13, WHITE);
+        alertBanner.setPadding(dp(12), dp(6), dp(12), dp(6));
+        alertBanner.setMaxWidth(dp(480)); alertBanner.setMaxLines(2);
+        LinearLayout.LayoutParams alertLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        alertLp.rightMargin = dp(12);
+        header.addView(alertBanner, alertLp);
         TextView back = button("Back to apps", this::finish); back.setPadding(dp(12), dp(7), dp(12), dp(7));
         header.addView(back);
         root.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
@@ -331,12 +337,48 @@ public final class DailyReview extends Activity {
         agendaScroll.setActive(resumed);
     }
 
+    private TextView alertBanner, forecastSource;
+
+    private void updateWeatherStatus(JSONObject weather) {
+        long now = System.currentTimeMillis(), checked = weather.optLong("alertsCheckedAt");
+        boolean fresh = ReviewWeather.alertCurrent(now, checked, weather.optBoolean("alertsError"));
+        JSONObject first = null;
+        int count = 0;
+        for (JSONObject alert : objects(weather, "alerts")) {
+            if (alert.optLong("expires") <= now || alert.optString("event").isEmpty()) continue;
+            if (first == null) first = alert;
+            count++;
+        }
+        alertBanner.setVisibility(first == null ? View.GONE : View.VISIBLE);
+        if (first != null) {
+            long effective = first.optLong("effective"), expires = first.optLong("expires");
+            String timing = effective > now ? " from " + fmt(effective, "EEE h:mm a")
+                    : " until " + fmt(expires, dayStart(expires) == dayStart(now) ? "h:mm a" : "EEE h:mm a");
+            alertBanner.setText((fresh ? "" : "Saved · ") + first.optString("event") + timing
+                    + (count > 1 ? "  +" + (count-1) : "") + "  ·  " + weather.optString("alertArea", "Local"));
+            alertBanner.setBackground(Ui.round(!fresh ? 0xFF5D4A35 : first.optInt("rank", 3) <= 1
+                    ? 0xFFA12339 : 0xFF80500B, dp(8)));
+        }
+        long fetched = weather.optLong("fetchedAt");
+        boolean stale = ReviewWeather.stale(now, fetched, weather.optLong("hourlyIssuedAt"),
+                weather.optLong("validUntil"), !weather.optString("error").isEmpty());
+        String source = "Axon".equals(weather.optString("source"))
+                ? (weather.optBoolean("reduced") ? "Limited coverage" : "Checked") : "NWS checked";
+        forecastSource.setText((stale ? "Saved · " : "") + source + " · " + age(fetched));
+        forecastSource.setTextColor(stale ? 0xFFFFCA83 : MUTED);
+    }
+
     private void updateFooter() {
         if (footer == null) return;
         JSONObject weather = object(data, "weather"), calendar = object(data, "calendar");
+        updateWeatherStatus(weather);
         int errors = 0; for (JSONObject source : objects(calendar, "sources")) if (!source.optString("error").isEmpty()) errors++;
-        String note = "Calendar checked " + age(calendar.optLong("checkedAt")) + "  ·  NWS forecast checked " + age(weather.optLong("fetchedAt"))
-                + "  ·  Refreshes hourly";
+        String note = "Calendar checked " + age(calendar.optLong("checkedAt"));
+        if (weather.has("alertsCheckedAt")) {
+            long checked = weather.optLong("alertsCheckedAt");
+            boolean fresh = ReviewWeather.alertCurrent(System.currentTimeMillis(), checked, weather.optBoolean("alertsError"));
+            note += (fresh ? "  ·  NWS alerts checked " : "  ·  NWS alerts unavailable · last check ") + age(checked);
+        }
         if (!calendar.optString("error").isEmpty() || errors > 0) note += "  ·  Calendar needs attention";
         if (!weather.optString("error").isEmpty()) note += "  ·  Weather refresh unavailable";
         if (cacheError) note += "  ·  Cache unavailable; last valid view retained";
@@ -345,7 +387,7 @@ public final class DailyReview extends Activity {
 
     private LinearLayout weatherCard(long start, long end) {
         LinearLayout box = card(); JSONObject weather = object(data, "weather");
-        addLine(box, weather.optString("label", "Weather"), 14, ACCENT);
+        addLine(box, weather.optString("label", "Local") + " · Forecast", 14, ACCENT);
         JSONObject current = null, daily = null; Integer high = null, low = null;
         long target = System.currentTimeMillis();
         for (JSONObject p : objects(weather, "hourly")) if (p.optLong("start") <= target && p.optLong("end") > target) current = p;
@@ -353,7 +395,7 @@ public final class DailyReview extends Activity {
             if (p.optBoolean("day")) { high = p.optInt("temperature"); daily = p; }
             else { low = p.optInt("temperature"); if (daily == null) daily = p; }
         }
-        String range = "High " + (high == null ? "—" : high + "°") + "  Low " + (low == null ? "—" : low + "°");
+        String range = "NWS high " + (high == null ? "—" : high + "°") + "  low " + (low == null ? "—" : low + "°");
         String condition = current != null ? current.optString("condition") : daily == null ? "Forecast unavailable" : daily.optString("condition");
         boolean daylight = current != null ? current.optBoolean("day", true) : daily == null || daily.optBoolean("day", true);
         LinearLayout summary = new LinearLayout(this); summary.setGravity(Gravity.CENTER_VERTICAL);
@@ -364,18 +406,20 @@ public final class DailyReview extends Activity {
         TextView highLow = label(range, 12, WHITE); highLow.setPadding(0, dp(3), 0, 0); temperatures.addView(highLow);
         summary.addView(temperatures, new LinearLayout.LayoutParams(0, WRAP, 1));
         box.addView(summary, new LinearLayout.LayoutParams(MATCH, WRAP));
-        addLine(box, condition, 15, WHITE);
+        addLine(box, condition, 14, WHITE);
+        if (current != null && "Axon".equals(weather.optString("source")))
+            addLine(box, current.optInt("sources") > 0 ? "Axon · " + hour(current).guidance()
+                    : "NWS only this hour", 12, ACCENT);
         if (current != null) {
             LinearLayout precipitation = new LinearLayout(this); precipitation.setGravity(Gravity.CENTER_VERTICAL);
             precipitation.addView(WeatherIcon.precipitation(this), new LinearLayout.LayoutParams(dp(13), dp(13)));
             TextView detail = label(" " + (current.isNull("rain") ? "—" : current.optInt("rain") + "%")
-                    + " precip · Wind " + current.optString("wind"), 10, MUTED);
+                    + " NWS precip · " + current.optString("wind"), 10, MUTED);
             precipitation.addView(detail, new LinearLayout.LayoutParams(0, WRAP, 1)); box.addView(precipitation);
         }
-        addLine(box, "Forecast · " + fmt(target, "h a") + "  ·  NWS " + age(weather.optLong("hourlyIssuedAt")), 10, MUTED);
-        if (!weather.optString("error").isEmpty() || System.currentTimeMillis()-weather.optLong("fetchedAt") > 2*HOUR
-                || System.currentTimeMillis()-weather.optLong("hourlyIssuedAt") > 6*HOUR)
-            addLine(box, "Saved forecast · check refresh time below", 11, 0xFFFFCA83);
+        forecastSource = label("", 11, MUTED);
+        forecastSource.setPadding(0, dp(4), 0, 0);
+        box.addView(forecastSource);
         focusLines(box); return box;
     }
 
@@ -431,13 +475,16 @@ public final class DailyReview extends Activity {
         return list;
     }
 
+    private ReviewWeather.Hour hour(JSONObject p) {
+        Double rain = p.isNull("rain") ? null : p.optDouble("rain", Double.NaN);
+        return new ReviewWeather.Hour(p.optLong("start"), p.optLong("end"),
+                p.optDouble("temperature", Double.NaN), rain, p.optString("condition"), p.optBoolean("day", true),
+                p.optInt("sources"), p.optDouble("minimum"), p.optDouble("maximum"));
+    }
+
     private HourlyChart hourly(long start, long end) {
         List<ReviewWeather.Hour> hours = new ArrayList<>();
-        for (JSONObject p : objects(object(data, "weather"), "hourly")) {
-            Double rain = p.isNull("rain") ? null : p.optDouble("rain", Double.NaN);
-            hours.add(new ReviewWeather.Hour(p.optLong("start"), p.optLong("end"),
-                    p.optDouble("temperature", Double.NaN), rain, p.optString("condition"), p.optBoolean("day", true)));
-        }
+        for (JSONObject p : objects(object(data, "weather"), "hourly")) hours.add(hour(p));
         return new HourlyChart(this, new ReviewWeather.Series(hours, start, end, System.currentTimeMillis()), zone);
     }
 }

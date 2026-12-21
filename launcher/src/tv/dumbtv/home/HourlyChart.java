@@ -40,7 +40,7 @@ final class HourlyChart extends View {
         ReviewWeather.Hour hour = series.hours.get(selected);
         setContentDescription("Hourly forecast, " + time(hour.start) + ", " + Math.round(hour.temperature)
                 + " degrees F, " + hour.condition + ", precipitation " + (hour.rain == null ? "unknown" : rain(hour))
-                + ". Left and right inspect hours.");
+                + ", " + hour.guidance() + ". Left and right inspect hours.");
     }
     @Override public boolean onKeyDown(int code, KeyEvent event) {
         int next = selected;
@@ -75,12 +75,27 @@ final class HourlyChart extends View {
         WeatherIcon.drop(canvas, getWidth()-dp(54), dp(2), dp(14));
         label(canvas, rain(chosen), getWidth()-dp(8), dp(14), 11, BLUE, Paint.Align.RIGHT);
         text.setTextSize(dp(10)); text.setColor(MUTED); text.setTextAlign(Paint.Align.LEFT);
-        canvas.drawText(TextUtils.ellipsize(chosen.condition, text, getWidth()-dp(16), TextUtils.TruncateAt.END).toString(), dp(8), dp(29), text);
+        canvas.drawText(TextUtils.ellipsize(chosen.guidance() + " · " + chosen.condition, text, getWidth()-dp(16), TextUtils.TruncateAt.END).toString(), dp(8), dp(29), text);
         if (bottom <= top) return;
         ink.setStrokeWidth(dp(1)); ink.setColor(0xFF263B55);
         canvas.drawLine(left, top, right, top, ink); canvas.drawLine(left, bottom, right, bottom, ink);
         canvas.drawLine(left, (top+bottom)/2, right, (top+bottom)/2, ink);
         int size = series.hours.size(), stride = Math.max(1, (int)Math.ceil((size-1)/4.0));
+        // Leave missing hours and single-source intervals unshaded.
+        android.graphics.Path band = new android.graphics.Path();
+        ink.setColor(0x554DA7F5);
+        for (int i=1; i<size; i++) {
+            ReviewWeather.Hour a = series.hours.get(i-1), b = series.hours.get(i);
+            if (!series.connected(i) || a.sources < 2 || b.sources < 2) continue;
+            float x0 = left+(right-left)*(float)series.x(i-1), x1 = left+(right-left)*(float)series.x(i);
+            float scale = (bottom-top)/(float)(series.high-series.low);
+            band.rewind();
+            band.moveTo(x0, bottom-scale*(float)(a.maximum-series.low));
+            band.lineTo(x1, bottom-scale*(float)(b.maximum-series.low));
+            band.lineTo(x1, bottom-scale*(float)(b.minimum-series.low));
+            band.lineTo(x0, bottom-scale*(float)(a.minimum-series.low));
+            band.close(); canvas.drawPath(band, ink);
+        }
         float lastX = 0, lastY = 0;
         for (int i=0; i<size; i++) {
             ReviewWeather.Hour hour = series.hours.get(i);

@@ -153,7 +153,7 @@ class ADB:
             raise RuntimeError("TV transfer failed; keeping its previous photo index")
         return result.stdout.strip()
 
-    def connect(self):
+    def connect(self, reuse_review=False):
         expected_serial = None
         if self.service is not None:
             from device_service import resolve, serial
@@ -168,7 +168,19 @@ class ADB:
             with socket.create_connection((host, int(port)), timeout=3):
                 pass
         except OSError:
-            return False  # Never wake a sleeping TV merely to refresh its photos.
+            # A separate TCP probe can fail while the native owner's existing
+            # ADB transport is healthy. Never reconnect or wake on this path.
+            if not reuse_review or expected_serial is None:
+                return False
+            try:
+                if self.call("get-state", timeout=5) != "device":
+                    return False
+                actual = self.call("shell", "getprop ro.serialno", timeout=5)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                return False
+            if actual != expected_serial:
+                raise RuntimeError("TV identity does not match its configured service")
+            return True
         result = subprocess.run(self.arguments + ["connect", self.device],
                                 capture_output=True, text=True, timeout=10)
         if result.returncode:
@@ -467,6 +479,7 @@ def refresh(config, prepare_only=False, dry_run=False, limit=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
+    parser.add_argument("--weather-only", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int)
@@ -478,9 +491,11 @@ def main():
         # prevent weather/calendar updates. Both jobs use the same native owner.
         import daily_review
         try:
-            print(json.dumps({"review": daily_review.refresh(config, args.prepare_only)}))
+            print(json.dumps({"review": daily_review.refresh(config, args.prepare_only, weather_only=args.weather_only)}))
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
             print(json.dumps({"review": "refresh_failed_cache_retained"}), file=sys.stderr)
+    if args.weather_only:
+        return 0
     if config.get("weather_video", {}).get("enabled") and not args.dry_run:
         import weather_video
         try:

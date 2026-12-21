@@ -11,6 +11,8 @@ final class PhotoOwner: NSObject, NSApplicationDelegate {
     private let root = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/TV Memories")
     private var server: Process?
+    private var weatherSync: Process?
+    private var weatherTimer: Timer?
     private var sync: Process?
     private var connection: NWConnection?
     private var timer: Timer?
@@ -47,6 +49,14 @@ final class PhotoOwner: NSObject, NSApplicationDelegate {
             timer.schedule(deadline: .now(), repeating: 0.25)
             timer.setEventHandler { receiver.poll() }
             commandTimer = timer; timer.resume()
+        }
+        if let review = config["daily_review"] as? [String: Any], review["enabled"] as? Bool == true,
+           let weather = review["weather"] as? [String: Any], weather["alerts"] as? Bool == true {
+            let updates = Timer(fire: Date().addingTimeInterval(150), interval: 300, repeats: true) { [weak self] _ in
+                self?.refreshWeather()
+            }
+            weatherTimer = updates
+            RunLoop.main.add(updates, forMode: .common)
         }
         timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
             self?.refreshNow()
@@ -134,6 +144,19 @@ final class PhotoOwner: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.runRefresh() }
     }
 
+    // The review file lock serializes this with the hourly calendar publication.
+    private func refreshWeather() {
+        guard weatherSync?.isRunning != true, ensureServer() else { return }
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        child.arguments = [root.appendingPathComponent("sync.py").path, "--weather-only",
+                           "--config", root.appendingPathComponent("config.json").path]
+        child.standardOutput = log("refresh.log")
+        child.standardError = child.standardOutput
+        do { try child.run(); weatherSync = child }
+        catch { status.title = "Weather refresh needs attention" }
+    }
+
     private func runRefresh() {
         guard sync == nil, server?.isRunning == true else {
             status.title = "TV connection helper stopped"; return
@@ -169,6 +192,8 @@ final class PhotoOwner: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         connection?.cancel(); timer?.invalidate(); retryTimer?.invalidate()
         commandTimer?.cancel()
+        weatherTimer?.invalidate()
+        if weatherSync?.isRunning == true { weatherSync?.terminate() }
         if sync?.isRunning == true { sync?.terminate() }
         if server?.isRunning == true { server?.terminate() }
     }

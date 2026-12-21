@@ -42,6 +42,17 @@ class DeviceServiceTest(unittest.TestCase):
                 sync.ADB('fixture-adb', '', 5038, 'adb-SYNTHETIC').connect()
             self.assertFalse(any('push' in c.args[0] for c in adb.call_args_list))
 
+    def test_review_reuses_only_live_verified_transport_when_probe_fails(self):
+        with patch("device_service.resolve", return_value=("fixture.local", 5555)), \
+             patch.object(sync.socket, "create_connection", side_effect=OSError()), \
+             patch.object(sync.subprocess, "run", side_effect=self.result) as adb:
+            connection = sync.ADB("fixture-adb", "", 5038, "adb-SYNTHETIC")
+            self.assertTrue(connection.connect(reuse_review=True))
+            with self.assertRaisesRegex(RuntimeError, "identity"):
+                sync.ADB("fixture-adb", "", 5038, "adb-OTHER").connect(reuse_review=True)
+            self.assertFalse(connection.connect())
+            self.assertFalse(any("connect" in c.args[0] for c in adb.call_args_list))
+
     def test_legacy_explicit_endpoint_still_works(self):
         with patch.object(sync.socket, 'create_connection'), patch.object(sync.subprocess, 'run', side_effect=self.result):
             self.assertTrue(sync.ADB('fixture-adb', 'fixture.local:5555').connect())
