@@ -191,7 +191,7 @@ def calendars(config, old, now):
             "sources": sources, "checkedAt": int(now.timestamp()*1000), "error": ""}
 
 
-def fetch(url):
+def fetch_document(url):
     if not url.startswith("https://api.weather.gov/"):
         raise ValueError("unexpected_weather_host")
     request = urllib.request.Request(url, headers={"User-Agent": "DumbTV-DailyReview (https://github.com/micahlee/dumbtv)",
@@ -200,7 +200,11 @@ def fetch(url):
         raw = response.read(MAX_BYTES+1)
     if len(raw) > MAX_BYTES:
         raise ValueError("weather_result_too_large")
-    return json.loads(raw)["properties"]
+    return json.loads(raw)
+
+
+def fetch(url):
+    return fetch_document(url)["properties"]
 
 
 def weather(config, now):
@@ -231,7 +235,7 @@ def weather(config, now):
             "hourlyIssuedAt": epoch(hourly["updateTime"]), "fetchedAt": now_ms, "error": ""}
 
 
-def refresh(owner, prepare_only=False, now=None):
+def refresh(owner, prepare_only=False, now=None, weather_only=False):
     if socket.gethostname() != owner["owner_host"]:
         raise RuntimeError("wrong_refresh_host")
     config = owner["daily_review"]
@@ -247,26 +251,30 @@ def refresh(owner, prepare_only=False, now=None):
         path = root / "review.json"
         old = json.loads(path.read_text()) if path.exists() else {}
         data = {"version": 1, "timezone": str(zone), "builtAt": int(now.timestamp()*1000)}
-        try:
-            data["calendar"] = calendars(config, old.get("calendar", {}), now)
-        except (RuntimeError, ValueError, KeyError, TypeError, OSError):
-            data["calendar"] = dict(old.get("calendar", {}), error="Calendar refresh unavailable; check the mini")
-        from calendar_dedup import project
-        data["calendar"] = project(data["calendar"], dict(config.get("dedup", {}),
-                                    timezone=str(zone)), root / "dedup-decisions.json", now.timestamp())
-        try:
-            data["weather"] = weather(config["weather"], now)
-        except (RuntimeError, ValueError, KeyError, TypeError, OSError):
-            data["weather"] = dict(old.get("weather", {}), error="Weather refresh unavailable; showing saved forecast")
+        if weather_only:
+            if not old.get("calendar") or old.get("timezone") != str(zone):
+                return "waiting_for_review"
+            data["calendar"] = old["calendar"]
+        else:
+            try:
+                data["calendar"] = calendars(config, old.get("calendar", {}), now)
+            except (RuntimeError, ValueError, KeyError, TypeError, OSError):
+                data["calendar"] = dict(old.get("calendar", {}), error="Calendar refresh unavailable; check the mini")
+            from calendar_dedup import project
+            data["calendar"] = project(data["calendar"], dict(config.get("dedup", {}),
+                                        timezone=str(zone)), root / "dedup-decisions.json", now.timestamp())
+        from review_weather import update
+        data["weather"] = update(config.get("weather", {}), old.get("weather", {}), now,
+                                 str(zone), weather, fetch_document)
         private_json(path, data)
         status = {"preparedAt": data["builtAt"], "calendarSources": len(data["calendar"].get("sources", [])),
                   "calendarNeedsAttention": bool(data["calendar"].get("error")) or any(s.get("error") for s in data["calendar"].get("sources", [])),
-                  "weatherNeedsAttention": bool(data["weather"].get("error")), "status": "prepared"}
+                  "weatherNeedsAttention": bool(data["weather"].get("error") or data["weather"].get("alertsError")), "status": "prepared"}
         status["calendarDedup"] = data["calendar"].get("dedup", {"state": "disabled"})
         if not prepare_only:
             from sync import ADB
             adb = ADB(owner["adb"], owner.get("device", ""), owner.get("adb_port", 5038), owner.get("device_service"))
-            if adb.connect():
+            if adb.connect(reuse_review=True):
                 adb.call("shell", "mkdir -p " + REMOTE)
                 adb.call("push", str(path), REMOTE + "/review.json.next")
                 adb.call("shell", "mv " + REMOTE + "/review.json.next " + REMOTE + "/review.json")

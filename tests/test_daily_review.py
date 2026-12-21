@@ -127,7 +127,7 @@ class DailyReviewTest(unittest.TestCase):
         class FakeADB:
             calls = []
             def __init__(self, *args): pass
-            def connect(self): return True
+            def connect(self, reuse_review=False): return True
             def call(self, *args):
                 self.calls.append(args)
                 if args[0] == "push": raise RuntimeError("failed push")

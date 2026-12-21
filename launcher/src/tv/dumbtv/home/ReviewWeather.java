@@ -29,16 +29,39 @@ final class ReviewWeather {
         return Kind.UNKNOWN;
     }
 
+    static boolean stale(long now, long fetched, long issued, long validUntil, boolean error) {
+        return error || fetched <= 0 || fetched > now + 60000 || now-fetched > 7200000
+                || (validUntil > 0 ? now >= validUntil : issued <= 0 || now-issued > 21600000);
+    }
+
+    static boolean alertCurrent(long now, long checked, boolean error) {
+        return !error && checked > 0 && checked <= now + 60000 && now-checked < 900000;
+    }
+
     static final class Hour {
         final long start, end;
-        final double temperature;
+        final double temperature, minimum, maximum;
+        final int sources;
         final Double rain;
         final String condition;
         final boolean day;
         Hour(long start, long end, double temperature, Double rain, String condition, boolean day) {
+            this(start, end, temperature, rain, condition, day, 0, temperature, temperature);
+        }
+        Hour(long start, long end, double temperature, Double rain, String condition, boolean day,
+             int sources, double minimum, double maximum) {
+            this.sources = sources >= 1 && sources <= 3 && minimum >= -150 && maximum <= 150
+                    && minimum <= temperature && temperature <= maximum ? sources : 0;
+            this.minimum = this.sources > 1 ? minimum : temperature;
+            this.maximum = this.sources > 1 ? maximum : temperature;
             this.start = start; this.end = end; this.temperature = temperature;
             this.rain = rain != null && Double.isFinite(rain) && rain >= 0 && rain <= 100 ? rain : null;
             this.condition = condition; this.day = day;
+        }
+        String guidance() {
+            if (sources == 0) return "NWS";
+            if (sources == 1) return "1 source";
+            return Math.round(minimum) + "–" + Math.round(maximum) + "° · " + sources + " sources";
         }
     }
 
@@ -53,7 +76,7 @@ final class ReviewWeather {
                 ordered.put(hour.start, hour);
             hours = Collections.unmodifiableList(new ArrayList<>(ordered.values()));
             double min = Double.POSITIVE_INFINITY, max = Double.NEGATIVE_INFINITY;
-            for (Hour hour : hours) { min = Math.min(min, hour.temperature); max = Math.max(max, hour.temperature); }
+            for (Hour hour : hours) { min = Math.min(min, hour.minimum); max = Math.max(max, hour.maximum); }
             if (hours.isEmpty()) { low = 0; high = 10; }
             else if (max-min < 1) { low = min-5; high = max+5; }
             else { low = Math.floor((min-2)/5)*5; high = Math.ceil((max+2)/5)*5; }

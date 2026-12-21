@@ -26,6 +26,14 @@ public final class ReviewWeatherTest {
         kind("Freezing Fog", ReviewWeather.Kind.FOG); kind("Haze", ReviewWeather.Kind.FOG);
         kind("Breezy", ReviewWeather.Kind.WIND); kind("Unavailable", ReviewWeather.Kind.UNKNOWN);
 
+        ReviewWeather.Hour blend = new ReviewWeather.Hour(0, HOUR, 41, null, "Clear", true, 2, 32, 50);
+        ReviewWeather.Series band = new ReviewWeather.Series(Collections.singletonList(blend), 0, HOUR, 0);
+        if (band.low > 32 || band.high < 50 || !blend.guidance().contains("32–50°")) throw new AssertionError("range");
+        if (!ReviewWeather.stale(HOUR, 1, 1, HOUR, false) || ReviewWeather.stale(HOUR, 1, 1, HOUR+1, false))
+            throw new AssertionError("validity");
+        if (ReviewWeather.alertCurrent(HOUR, HOUR-900000, false) || ReviewWeather.alertCurrent(HOUR, HOUR, true)
+                || !ReviewWeather.alertCurrent(HOUR, HOUR, false)) throw new AssertionError("alert freshness");
+
         ReviewWeather.Series trend = new ReviewWeather.Series(Arrays.asList(hour(3, 60, 30.0), hour(1, 50, null),
                 hour(2, 75, 0.0)), 0, 24*HOUR, HOUR);
         if (trend.hours.size() != 3 || !trend.connected(1) || !trend.connected(2)) throw new AssertionError("time ordering");

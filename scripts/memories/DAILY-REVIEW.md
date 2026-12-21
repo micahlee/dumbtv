@@ -55,13 +55,12 @@ chance. The calendar keeps its full height and width. Actual elapsed time sets
 horizontal spacing; missing intervals break the line rather than interpolating.
 Unknown precipitation is displayed as unknown, not zero. Flat, single-point and
 unavailable forecasts have explicit safe display behavior. No image downloads,
-chart libraries, new permissions or Mini/provider changes are needed.
+chart libraries or additional TV permissions are needed.
 
 ## Mini configuration
 
 Build/install only fresh, clean, fetched `origin/main`, as for the existing
-TV Memories helper. `build-mac.sh` also copies `daily_review.py`. The native app
-binary and macOS consent identity do not change. Add a `daily_review` object to
+TV Memories helper. `build-mac.sh` also copies `daily_review.py`. Use the matching native helper for five-minute weather checks. Add a `daily_review` object to
 the Mini's private existing `config.json`:
 
 ```json
@@ -76,6 +75,25 @@ the Mini's private existing `config.json`:
   }
 }
 ```
+
+For an optional blended forecast, set `daily_review.weather.home_forecast`
+to an object with `axon` (absolute installed CLI path) and `home` (absolute Axon
+resource home). The existing TV worker needs `service:weather:query-forecast`
+and get on Weather `records.forecasts`. Only the Home projection is requested.
+The current hour and graph use the same temperature mean. Shading spans the
+source range where adjacent hours have multiple source lineages. NWS supplies
+daily extremes, wind, sky and precipitation probability. Missing blend hours
+keep their NWS temperature. If the Home read fails, the configured point
+forecast remains the fallback. Expired or failed cached results show as saved.
+
+Set `daily_review.weather.alerts` to true for NWS alerts at the configured
+latitude and longitude. Choose a point and label for the area you want monitored.
+The Mini checks weather every five minutes while running, reusing the calendar
+snapshot between hourly updates. The TV checks the cache every minute. The
+header prioritizes tornado warnings, other warnings, watches and then other
+events, showing the remaining count. Failed reads or checks at least 15 minutes
+old mark retained alerts as saved. Expired events drop out even offline.
+The dashboard cannot replace emergency notifications. It never wakes the TV.
 
 Use the host's existing authenticated CLI/guard, never exported tokens or a
 credential-store workaround. macOS may require the user's normal local Keychain
